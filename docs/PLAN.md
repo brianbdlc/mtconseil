@@ -181,6 +181,13 @@ Lecture **assistée par l'IA des factures PDF uniquement** (les photos restent s
 
 **User stories** : US-34, US-35, US-36, US-37, US-38 (+ R6, R7)
 
+> **Partiellement livré** (branche `feat/section-4-textes-tableaux`) : `construireBilan`
+> (pure), les 4 textes rédigés à la main + titres de tableaux (`energy_settings`), et les
+> **3 vrais tableaux Word** (gaz, électricité, bilan) exportés sous « Référence énergétique »
+> — mois civils exacts et GJ entiers (sans les erreurs du modèle : 367 jours, mois décalés).
+> **Restent** : graphiques (figures A–E), degrés-jours, phrases d'annonce des figures,
+> tableaux 4/5, 4.3.1/4.3.2, rédaction IA du texte 4.3, avertissements de cohérence § US-38.
+
 ### Ce qu'on livre
 Une seule fonction pure **`construireBilan(...)`** calcule tout le dérivé (totaux, moyennes, %, GES, intensités, degrés-jours base 18 °C) à partir des valeurs **normalisées confirmées** (Phase 7) ; tableaux, graphiques et textes la **lisent, aucun ne recalcule** (R6). **GJ = valeur maîtresse** : kWh équiv. gaz = GJ non arrondi × 277,7778 (ne pas utiliser 10,53 kWh/m³ ; tolérance 0,1 % sur la colonne kWh équiv. au test de comparaison).
 

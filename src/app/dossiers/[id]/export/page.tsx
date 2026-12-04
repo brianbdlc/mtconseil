@@ -2,6 +2,12 @@ import { connection } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { chargerDonnees } from "@/lib/report/sourceSnapshot";
 import { sourceHash, estPerime } from "@/lib/ai/sourceData";
+import { chargerBilan } from "@/lib/report/bilanDossier";
+
+const MOIS = [
+  "janvier","février","mars","avril","mai","juin",
+  "juillet","août","septembre","octobre","novembre","décembre",
+];
 
 export const instant = false;
 
@@ -42,6 +48,32 @@ export default async function ExportPage({
     });
   const exportBloque = confirmees === 0 || perimees.length > 0;
 
+  // Section 4 (non bloquant) : quels tableaux sortent et pourquoi un manque.
+  const { bilan, annee, brouillons: facturesBrouillon } = await chargerBilan(supabase, id);
+  const moisList = (idx: number[]) => idx.map((i) => MOIS[i]).join(", ");
+  const s4: string[] = [];
+  if (annee == null) {
+    s4.push("Aucune année de référence choisie — aucun tableau de la section 4 (les textes sortent quand même).");
+  } else {
+    s4.push(
+      bilan?.gazComplet
+        ? "Tableau gaz : complet — inclus."
+        : `Tableau gaz : non généré (mois manquants : ${bilan ? moisList(bilan.gazMoisManquants) || "aucun" : "aucune facture"}).`,
+    );
+    s4.push(
+      bilan?.elecComplet
+        ? "Tableau électricité : complet — inclus."
+        : `Tableau électricité : non généré (mois manquants : ${bilan ? moisList(bilan.elecMoisManquants) || "aucun" : "aucune facture"}).`,
+    );
+    s4.push(
+      bilan?.gazComplet && bilan.elecComplet
+        ? "Tableau bilan : complet — inclus."
+        : "Tableau bilan : non généré (gaz et électricité doivent être complets).",
+    );
+    if (facturesBrouillon > 0)
+      s4.push(`${facturesBrouillon} facture${facturesBrouillon > 1 ? "s" : ""} en brouillon — exclue${facturesBrouillon > 1 ? "s" : ""} des calculs.`);
+  }
+
   return (
     <div className="flex max-w-xl flex-col gap-4">
       <h2 className="font-display text-lg font-bold text-navy">
@@ -73,6 +105,18 @@ export default async function ExportPage({
           </li>
         )}
       </ul>
+
+      {/* Section 4 — état des tableaux (non bloquant : les textes/titres sortent toujours). */}
+      <div className="flex flex-col gap-1.5">
+        <h3 className="text-sm font-semibold text-navy">Section 4 — Référence énergétique</h3>
+        <ul className="flex flex-col gap-1 text-sm text-navy">
+          {s4.map((t, i) => (
+            <li key={i} className={t.includes("non généré") || t.includes("Aucune") || t.includes("brouillon") ? "text-warning" : ""}>
+              {t}
+            </li>
+          ))}
+        </ul>
+      </div>
 
       <a
         href={`/dossiers/${id}/export/download`}

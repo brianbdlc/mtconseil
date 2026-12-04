@@ -53,5 +53,20 @@ if (found) {
 } else {
   console.log("titre 7.5 TONNES introuvable dans le rendu");
 }
+// Screenshots ciblés des tableaux de la section 4 (comparaison aux captures de Brian).
+for (const [marqueur, nom] of [
+  ["kWh_équiv.", "s4-gaz.png"],
+  ["ÉLE (GJ)", "s4-elec.png"],
+  ["Coût totaux", "s4-bilan.png"],
+]) {
+  const sec = page.locator("section.docx").filter({ hasText: marqueur }).first();
+  if (await sec.count()) {
+    await sec.screenshot({ path: path.join(outDir, nom) });
+    console.log(`${nom} écrit`);
+  } else {
+    console.log(`marqueur « ${marqueur} » introuvable`);
+  }
+}
+
 await browser.close();
 console.log("rendu terminé");

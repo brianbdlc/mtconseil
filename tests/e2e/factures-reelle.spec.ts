@@ -32,9 +32,9 @@ test.describe("Factures réelles Énergir (local seulement)", () => {
     projectId = "";
   });
 
-  const C = { gazM3: 1, gazGJ: 2, gazKwh: 3, gazCout: 4 };
-  function moisCell(page: Page, mois: string, col: number): Locator {
-    return page.locator(`[data-apercu] [data-mois="${mois}"] td`).nth(col);
+  const C = { gazM3: "gaz-m3", gazGJ: "gaz-gj", gazKwh: "gaz-kwh", gazCout: "gaz-cout" };
+  function moisCell(page: Page, mois: string, col: string): Locator {
+    return page.locator(`[data-apercu] [data-mois="${mois}"] [data-col="${col}"]`);
   }
   async function num(loc: Locator): Promise<number> {
     const t = (await loc.textContent()) ?? "";
