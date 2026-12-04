@@ -25,6 +25,7 @@ export type BilanDossier = {
   superficiePi2: number | null; // superficie brute confirmée (intensités)
   fournisseurs: { elec: string | null; gaz: string | null };
   compteurs: { elec: number | null; gaz: number | null };
+  facturesNorm: FactureNorm[]; // factures RETENUES (confirmées) normalisées (cohérence Export)
 };
 
 const douzeNombres = (x: unknown): Cell[] | null => {
@@ -78,7 +79,7 @@ export async function chargerBilan(
 
   const brouillons = (rows ?? []).filter((r) => r.statut !== "confirme").length;
   const base = { annee, brouillons, dj, s4Confirme, facteursPresents, superficiePi2, fournisseurs, compteurs };
-  if (!annee || !rows?.length) return { bilan: null, ...base };
+  if (!annee || !rows?.length) return { bilan: null, ...base, facturesNorm: [] };
 
   const pcs = es?.pouvoir_calorifique_mj_m3 ?? PCS_DEFAUT_MJ_M3;
   const norms: FactureNorm[] = rows
@@ -97,5 +98,5 @@ export async function chargerBilan(
     facteurGesElec: facteursPresents ? es?.facteur_ges_elec : null,
     superficiePi2,
   });
-  return { bilan, ...base };
+  return { bilan, ...base, facturesNorm: norms.filter((f) => f.retenue) };
 }
