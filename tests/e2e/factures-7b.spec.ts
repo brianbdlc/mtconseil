@@ -27,11 +27,9 @@ test.describe("Factures 7b — lecture PDF assistée (local + IA)", () => {
     projectId = await seedProject(a, `7b-${Date.now()}`);
     await setEnergySettings(a, projectId, { annee: 2026, pcs: 37.89 });
     // Brouillon vide dans l'onglet Gaz : la lecture doit le remplir.
-    const { data: fac, error } = await a
+    const { error } = await a
       .from("factures")
-      .insert({ project_id: projectId, position: 0, source: "gaz" })
-      .select("id")
-      .single();
+      .insert({ project_id: projectId, position: 0, source: "gaz" });
     if (error) throw error;
 
     await page.goto(`/dossiers/${projectId}/factures?onglet=gaz`);

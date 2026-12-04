@@ -10,7 +10,14 @@ import {
   TITRE_TABLEAU_ELEC_DEFAUT,
   titreTableauBilanDefaut,
 } from "@/lib/energyParams";
-import { normaliser, couverture, type FactureNorm, type MoisCouverture } from "@/lib/factures/normalize";
+import {
+  normaliser,
+  couverture,
+  repartitionMois,
+  type FactureNorm,
+  type MoisCouverture,
+  type RepartitionMois,
+} from "@/lib/factures/normalize";
 import { construireBilan, type Bilan, type BilanMois, type Cell } from "@/lib/factures/bilan";
 import { avertissements } from "@/lib/factures/coherence";
 import { useAutosave } from "@/lib/useAutosave";
@@ -121,6 +128,7 @@ export default function FacturesClient({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [lowConf, setLowConf] = useState<Set<string>>(new Set());
   const [lectureWarning, setLectureWarning] = useState<string | null>(null);
+  const [resumeOuvert, setResumeOuvert] = useState(false);
 
   // Onglet actif dans l'URL (?onglet=gaz|elec|bilan) : survit au rechargement, pas de route.
   // On met à jour l'URL via history.replaceState → l'état du composant est conservé (pas de
@@ -132,6 +140,7 @@ export default function FacturesClient({
   });
   function changeOnglet(o: Onglet) {
     setOnglet(o);
+    setResumeOuvert(false);
     const u = new URL(window.location.href);
     u.searchParams.set("onglet", o);
     window.history.replaceState(null, "", u);
@@ -158,9 +167,16 @@ export default function FacturesClient({
   }, [pcs, annee, titre, projectId]);
 
   // --- Autosave par ligne ---------------------------------------------------
+  // Timers PAR LIGNE (ref Map) : chaque ligne a son propre timer débouncé, qu'on peut annuler
+  // précisément lors d'une confirmation (sinon une sauvegarde en attente, qui force
+  // « brouillon », pourrait atterrir APRÈS le confirm et rouvrir la facture — course brief §6).
   const rowSaved = useRef<Record<string, string>>({});
+  const rowTimers = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  function annulerTimer(id: string) {
+    clearTimeout(rowTimers.current.get(id));
+    rowTimers.current.delete(id);
+  }
   useEffect(() => {
-    const timers: ReturnType<typeof setTimeout>[] = [];
     for (const r of rows) {
       const ser = JSON.stringify(toPayload(r));
       if (rowSaved.current[r.id] === undefined) {
@@ -168,15 +184,20 @@ export default function FacturesClient({
         continue;
       }
       if (rowSaved.current[r.id] === ser) continue;
+      annulerTimer(r.id); // reprogramme le timer de CETTE ligne (sans toucher aux autres)
       const t = setTimeout(async () => {
+        rowTimers.current.delete(r.id);
         await updateFacture(r.id, projectId, toPayload(r));
         rowSaved.current[r.id] = ser;
         setRows((rs) => rs.map((x) => (x.id === r.id ? { ...x, statut: "brouillon" } : x)));
       }, 800);
-      timers.push(t);
+      rowTimers.current.set(r.id, t);
     }
-    return () => timers.forEach(clearTimeout);
   }, [rows, projectId]);
+  useEffect(() => {
+    const timers = rowTimers.current;
+    return () => timers.forEach(clearTimeout);
+  }, []);
 
   function patch(id: string, p: Partial<EditRow>) {
     setRows((rs) => rs.map((r) => (r.id === id ? appliquer(r, p) : r)));
@@ -235,16 +256,14 @@ export default function FacturesClient({
     return n;
   }
 
-  // Focus d'une case après création d'une ligne (navigation Tab en bas de grille).
-  // La cible est dans un ref (pas d'état) : l'effet se déclenche au changement de `rows`,
-  // focalise la nouvelle ligne une fois rendue, puis vide le ref.
-  const debutRefs = useRef<Map<string, HTMLInputElement | null>>(new Map());
+  // Focus d'une case (clé `${id}:${champ}`) après création d'une ligne (Tab) ou depuis le
+  // grand tableau (« Corriger »). Cible dans un ref (pas d'état) ; l'effet se déclenche au
+  // changement de `rows`/`onglet`, focalise une fois la case rendue, puis vide le ref.
+  const cellRefs = useRef<Map<string, HTMLInputElement | null>>(new Map());
   const pendingFocus = useRef<string | null>(null);
-  useEffect(() => {
-    if (!pendingFocus.current) return;
-    debutRefs.current.get(pendingFocus.current)?.focus();
-    pendingFocus.current = null;
-  }, [rows]);
+  function registerCell(id: string, field: string, el: HTMLInputElement | null) {
+    cellRefs.current.set(`${id}:${field}`, el);
+  }
 
   // Crée une ligne (même source/compteur, début = lendemain de la dernière fin) et renvoie son id.
   async function ajouterLigne(source: "gaz" | "elec", compteur: string, dateDebut: string | null) {
@@ -284,13 +303,27 @@ export default function FacturesClient({
   }
 
   async function confirmer(r: EditRow) {
-    await confirmFacture(r.id, projectId, toPayload(r));
+    // Annule la sauvegarde en attente AVANT de confirmer, et verrouille rowSaved pour que
+    // l'effet ne reprogramme pas de save « brouillon » après le confirm (course brief §6).
+    annulerTimer(r.id);
     rowSaved.current[r.id] = JSON.stringify(toPayload(r));
+    await confirmFacture(r.id, projectId, toPayload(r));
     setRows((rs) => rs.map((x) => (x.id === r.id ? { ...x, statut: "confirme" } : x)));
   }
   async function rouvrir(r: EditRow) {
+    annulerTimer(r.id);
     await setStatutAction(r.id, projectId, "brouillon");
     setRows((rs) => rs.map((x) => (x.id === r.id ? { ...x, statut: "brouillon" } : x)));
+  }
+  // Confirmation en groupe : confirme les lignes « prêtes » (même garde anti-course par ligne).
+  async function confirmerGroupe(pretes: EditRow[]) {
+    for (const r of pretes) {
+      annulerTimer(r.id);
+      rowSaved.current[r.id] = JSON.stringify(toPayload(r));
+    }
+    await Promise.all(pretes.map((r) => confirmFacture(r.id, projectId, toPayload(r))));
+    const ids = new Set(pretes.map((r) => r.id));
+    setRows((rs) => rs.map((x) => (ids.has(x.id) ? { ...x, statut: "confirme" } : x)));
   }
   async function supprimer(r: EditRow) {
     if (!confirm("Supprimer cette facture ?")) return;
@@ -325,20 +358,110 @@ export default function FacturesClient({
         })),
     [rows],
   );
-  const { bilan, avertsGaz, avertsElec } = useMemo(() => {
+  const { bilan, avertsGaz, avertsElec, repGaz, repElec } = useMemo(() => {
     if (anneeNum == null)
-      return { bilan: null as Bilan | null, avertsGaz: [] as string[], avertsElec: [] as string[] };
+      return {
+        bilan: null as Bilan | null,
+        avertsGaz: [] as string[],
+        avertsElec: [] as string[],
+        repGaz: null as RepartitionMois[] | null,
+        repElec: null as RepartitionMois[] | null,
+      };
     const all = avertissements(facturesNorm, anneeNum);
     return {
       bilan: construireBilan(normaliser(facturesNorm, anneeNum), anneeNum, pcsNum),
       // Chaque message est étiqueté « (gaz) » ou « (électricité) » → on l'affiche dans son onglet.
       avertsGaz: all.filter((a) => a.includes("(gaz")),
       avertsElec: all.filter((a) => a.includes("(électricité")),
+      // Répartition mois→factures (cellules cliquables du grand tableau). Inclut les brouillons.
+      repGaz: repartitionMois(facturesNorm, "gaz", anneeNum),
+      repElec: repartitionMois(facturesNorm, "elec", anneeNum),
     };
   }, [facturesNorm, anneeNum, pcsNum]);
 
   const source: "gaz" | "elec" = onglet === "elec" ? "elec" : "gaz";
   const groupes = useMemo(() => grouperParCompteur(rows.filter((r) => r.source === source)), [rows, source]);
+
+  // Focus différé d'une case (après Tab-création ou « Corriger » depuis le grand tableau).
+  useEffect(() => {
+    if (!pendingFocus.current) return;
+    const el = cellRefs.current.get(pendingFocus.current);
+    if (el) {
+      el.focus();
+      el.select?.();
+      pendingFocus.current = null;
+    }
+  }, [rows, onglet]);
+
+  // Retrouve la facture d'une contribution du grand tableau (par source + compteur + période).
+  function resoudreLigne(src: "gaz" | "elec", compteur: string, debutIso: string, finIso: string) {
+    return rows.find(
+      (r) => r.source === src && r.compteur === compteur && r.debut === debutIso && r.fin === finIso,
+    );
+  }
+  // « Corriger » : ouvre le bon onglet, sélectionne la ligne, place le curseur (conso ou montant).
+  // Facture confirmée → on la rouvre d'abord.
+  async function corriger(r: EditRow, champ: "conso" | "ttc") {
+    if (r.statut === "confirme") await rouvrir(r);
+    changeOnglet(r.source);
+    setSelectedId(r.id);
+    pendingFocus.current = `${r.id}:${champ}`;
+  }
+
+  // Résumé de confirmation en groupe d'une source. « Prête » = brouillon + dates valides +
+  // conso + montant av.tx présents + aucun chevauchement sur son compteur.
+  const resume = useMemo(() => {
+    const srcRows = rows.filter((r) => r.source === source);
+    const chevauche = new Set<string>();
+    if (anneeNum != null)
+      for (const cpt of new Set(srcRows.map((r) => r.compteur))) {
+        const fn = facturesNorm.filter((f) => f.source === source && f.compteur === cpt);
+        if (couverture(fn, source, anneeNum).some((m) => m.chevauchement)) chevauche.add(cpt);
+      }
+    const raison = (r: EditRow): string | null => {
+      if (!r.debut || !r.fin) return "dates manquantes";
+      if (dayNum(r.fin) < dayNum(r.debut)) return "fin de période avant le début";
+      if (parseNombreFr(r.conso) == null) return "consommation manquante";
+      if (parseNombreFr(r.avtx) == null) return "montant avant taxes manquant";
+      if (chevauche.has(r.compteur)) return "chevauchement de périodes sur le compteur";
+      return null;
+    };
+    const pretes: EditRow[] = [];
+    const exclues: { r: EditRow; raison: string }[] = [];
+    for (const r of srcRows) {
+      if (r.statut === "confirme") continue;
+      const x = raison(r);
+      if (x) exclues.push({ r, raison: x });
+      else pretes.push(r);
+    }
+    let totalConso = 0;
+    let totalAvtx = 0;
+    for (const r of pretes) {
+      totalConso += parseNombreFr(r.conso) ?? 0;
+      totalAvtx += parseNombreFr(r.avtx) ?? 0;
+    }
+    // Mois encore incomplets une fois les prêtes confirmées (confirmées + prêtes retenues).
+    let incomplets: number[] = [];
+    if (anneeNum != null) {
+      const pretesIds = new Set(pretes.map((r) => r.id));
+      const fn: FactureNorm[] = srcRows
+        .filter((r) => r.debut && r.fin)
+        .map((r) => ({
+          source: r.source,
+          compteur: r.compteur,
+          debut: new Date(`${r.debut}T00:00:00Z`),
+          fin: new Date(`${r.fin}T00:00:00Z`),
+          consommation: parseNombreFr(r.conso),
+          coutAvtx: parseNombreFr(r.avtx),
+          retenue: r.statut === "confirme" || pretesIds.has(r.id),
+        }));
+      incomplets = couverture(fn, source, anneeNum)
+        .map((m, i) => ({ m, i }))
+        .filter((x) => etatBande(x.m) !== "vert")
+        .map((x) => x.i);
+    }
+    return { pretes, exclues, totalConso, totalAvtx, incomplets };
+  }, [rows, source, facturesNorm, anneeNum]);
 
   return (
     <div className="flex flex-col gap-6">
@@ -405,10 +528,39 @@ export default function FacturesClient({
           onBlur={flushS4}
           status={s4Status}
           error={s4Error}
+          repGaz={repGaz}
+          repElec={repElec}
+          resoudreLigne={resoudreLigne}
+          onCorriger={corriger}
         />
       ) : (
         <div className="flex flex-col gap-5 lg:flex-row lg:items-start" data-onglet={source}>
           <div className="flex min-w-0 flex-1 flex-col gap-5">
+            {/* Confirmation en groupe de la source */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="font-display text-lg font-bold text-navy">
+                Factures de {source === "gaz" ? "gaz naturel" : "l’électricité"}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setResumeOuvert((v) => !v)}
+                className="h-10 rounded-md bg-amber px-4 text-sm font-medium text-navy hover:bg-amber-hover"
+              >
+                Vérifier et confirmer les factures de {source === "gaz" ? "gaz" : "l’électricité"}
+              </button>
+            </div>
+            {resumeOuvert && (
+              <ResumeGroupe
+                source={source}
+                resume={resume}
+                onConfirmer={async () => {
+                  await confirmerGroupe(resume.pretes);
+                  setResumeOuvert(false);
+                }}
+                onAnnuler={() => setResumeOuvert(false)}
+              />
+            )}
+
             {/* Avertissements de cohérence de CETTE source (non bloquants) */}
             {(source === "gaz" ? avertsGaz : avertsElec).length > 0 && (
               <div className="flex flex-col gap-1 rounded-md bg-amber-tint p-3 text-sm text-warning" role="alert">
@@ -447,9 +599,9 @@ export default function FacturesClient({
                   onTabCreate={async () => {
                     const last = g.rows[g.rows.length - 1];
                     const id = await ajouterLigne(source, g.compteur, last?.fin ? lendemain(last.fin) : null);
-                    if (id) pendingFocus.current = id;
+                    if (id) pendingFocus.current = `${id}:debut`;
                   }}
-                  registerDebutRef={(id, el) => debutRefs.current.set(id, el)}
+                  registerCell={registerCell}
                 />
               ))
             )}
@@ -517,7 +669,7 @@ function CompteurBloc({
   onDelete,
   onAjouter,
   onTabCreate,
-  registerDebutRef,
+  registerCell,
 }: {
   source: "gaz" | "elec";
   compteur: string;
@@ -535,7 +687,7 @@ function CompteurBloc({
   onDelete: (r: EditRow) => void;
   onAjouter: () => void;
   onTabCreate: () => void;
-  registerDebutRef: (id: string, el: HTMLInputElement | null) => void;
+  registerCell: (id: string, field: string, el: HTMLInputElement | null) => void;
 }) {
   // `compteur` fait partie de la `key` du bloc → un renommage remonte le composant et
   // réinitialise `num` ; pas de synchronisation d'effet nécessaire.
@@ -606,7 +758,7 @@ function CompteurBloc({
             onRouvrir={() => onRouvrir(r)}
             onDelete={() => onDelete(r)}
             onTabCreate={onTabCreate}
-            registerDebutRef={(el) => registerDebutRef(r.id, el)}
+            registerCell={registerCell}
           />
         ))}
       </ul>
@@ -640,7 +792,7 @@ function FactureLigne({
   onRouvrir,
   onDelete,
   onTabCreate,
-  registerDebutRef,
+  registerCell,
 }: {
   r: EditRow;
   grid: string;
@@ -656,7 +808,7 @@ function FactureLigne({
   onRouvrir: () => void;
   onDelete: () => void;
   onTabCreate: () => void;
-  registerDebutRef: (el: HTMLInputElement | null) => void;
+  registerCell: (id: string, field: string, el: HTMLInputElement | null) => void;
 }) {
   const locked = r.statut === "confirme";
   const low = (f: keyof EditRow) => lowConf.has(`${r.id}:${f}`);
@@ -685,7 +837,7 @@ function FactureLigne({
           disabled={locked}
           onChange={(iso) => onPatch({ debut: iso })}
           ariaLabel="Début de période"
-          inputRef={registerDebutRef}
+          inputRef={(el) => registerCell(r.id, "debut", el)}
           lowConf={low("debut")}
         />
       </Cell>
@@ -705,10 +857,11 @@ function FactureLigne({
         </span>
       </Cell>
       <Cell label={source === "gaz" ? "Conso (m³)" : "Conso (kWh)"}>
-        <input aria-label="Consommation" value={r.conso} inputMode="decimal" disabled={locked} onChange={(e) => onPatch({ conso: e.target.value })} className={inp("conso")} />
+        <input ref={(el) => registerCell(r.id, "conso", el)} aria-label="Consommation" value={r.conso} inputMode="decimal" disabled={locked} onChange={(e) => onPatch({ conso: e.target.value })} className={inp("conso")} />
       </Cell>
       <Cell label="Total taxes incl. ($)">
         <input
+          ref={(el) => registerCell(r.id, "ttc", el)}
           aria-label="Montant taxes incluses"
           value={r.ttc}
           inputMode="decimal"
@@ -831,6 +984,73 @@ function Bande({ cov }: { cov: MoisCouverture[] }) {
 }
 
 // ---------------------------------------------------------------------------
+// Résumé de confirmation en groupe (in-page, pas window.confirm). Rien n'est confirmé sans
+// le clic final ; les exclues restent brouillon avec leur raison.
+function ResumeGroupe({
+  source,
+  resume,
+  onConfirmer,
+  onAnnuler,
+}: {
+  source: "gaz" | "elec";
+  resume: {
+    pretes: EditRow[];
+    exclues: { r: EditRow; raison: string }[];
+    totalConso: number;
+    totalAvtx: number;
+    incomplets: number[];
+  };
+  onConfirmer: () => void;
+  onAnnuler: () => void;
+}) {
+  const unite = source === "gaz" ? "m³" : "kWh";
+  const { pretes, exclues, totalConso, totalAvtx, incomplets } = resume;
+  return (
+    <div className="flex flex-col gap-3 rounded-md border border-navy bg-n50 p-4" data-resume-groupe role="dialog" aria-label="Résumé de confirmation">
+      <p className="text-sm font-semibold text-navy">
+        {pretes.length} facture{pretes.length > 1 ? "s" : ""} prête{pretes.length > 1 ? "s" : ""} à confirmer.
+      </p>
+      {pretes.length > 0 && (
+        <p className="text-sm text-navy tabular-nums">
+          Total saisi : <strong>{nombreFr(totalConso, 0)} {unite}</strong> · <strong>{montantFr(totalAvtx)}</strong> (av.tx)
+        </p>
+      )}
+      {incomplets.length > 0 && (
+        <p className="text-xs text-warning">
+          Mois encore incomplets après confirmation : {incomplets.map((i) => MOIS[i]).join(", ")}.
+        </p>
+      )}
+      {exclues.length > 0 && (
+        <div className="flex flex-col gap-1">
+          <span className="text-xs font-medium text-n500">Exclues (restent brouillon) :</span>
+          <ul className="flex flex-col gap-0.5 text-xs text-n500">
+            {exclues.map(({ r, raison }) => (
+              <li key={r.id}>
+                {r.compteur || "Sans numéro"}
+                {r.debut ? ` — ${r.debut}` : ""} : {raison}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      <div className="flex items-center gap-3">
+        <button
+          type="button"
+          onClick={onConfirmer}
+          disabled={pretes.length === 0}
+          className="h-10 rounded-md bg-amber px-4 text-sm font-medium text-navy hover:bg-amber-hover disabled:opacity-50"
+        >
+          Confirmer {pretes.length} facture{pretes.length > 1 ? "s" : ""}
+        </button>
+        <button type="button" onClick={onAnnuler} className="h-10 rounded-md border border-navy px-4 text-sm font-medium text-navy hover:bg-n0">
+          Annuler
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Panneau fichier de la ligne sélectionnée : réutilise FactureFichier (téléversement,
 // zoom/rotation, « Lire la facture (IA) ») ; la lecture pré-remplit la ligne sélectionnée.
 function FacturePanneau({
@@ -890,19 +1110,21 @@ const fmtEnt = (v: Cell) => (v == null ? null : nombreFr(v, 0));
 const fmtCout = (v: Cell) => (v == null ? null : montantFr(v)); // 2 déc. + « $ »
 const fmtCoutTot = (v: Cell) => (v == null ? null : `${nombreFr(v, 0)}${NBSP}$`); // entier + « $ »
 
-// Colonnes du grand tableau : clé data-col, lecture d'un mois, format (§8.4).
-const COLS: { col: string; get: (m: BilanMois) => Cell; fmt: (v: Cell) => string | null; label: string }[] = [
+// Colonnes du grand tableau : clé data-col, lecture d'un mois, format (§8.4). `click` =
+// quelle source/métrique ouvrir au clic sur la cellule mensuelle (jours non cliquable).
+type ClicCol = { src: "gaz" | "elec" | "total"; kind: "conso" | "cout" };
+const COLS: { col: string; get: (m: BilanMois) => Cell; fmt: (v: Cell) => string | null; label: string; click?: ClicCol }[] = [
   { col: "jours", get: (m) => m.jours, fmt: fmtEnt, label: "jours" },
-  { col: "gaz-m3", get: (m) => m.gazM3, fmt: fmtEnt, label: "m³" },
-  { col: "gaz-cout", get: (m) => m.gazCout, fmt: fmtCout, label: "Coût (av.tx)" },
-  { col: "gaz-gj", get: (m) => m.gazGj, fmt: fmtEnt, label: "GN (GJ)" },
-  { col: "gaz-kwh", get: (m) => m.gazKwh, fmt: fmtEnt, label: "kWh_équiv." },
-  { col: "elec-kwh", get: (m) => m.elecKwh, fmt: fmtEnt, label: "kWh" },
-  { col: "elec-cout", get: (m) => m.elecCout, fmt: fmtCout, label: "Coût (av.tx)" },
-  { col: "elec-gj", get: (m) => m.elecGj, fmt: fmtEnt, label: "ÉLE (GJ)" },
-  { col: "tot-kwh", get: (m) => m.totKwh, fmt: fmtEnt, label: "kWh" },
-  { col: "tot-gj", get: (m) => m.totGj, fmt: fmtEnt, label: "GJ" },
-  { col: "tot-cout", get: (m) => m.totCout, fmt: fmtCoutTot, label: "Coût totaux" },
+  { col: "gaz-m3", get: (m) => m.gazM3, fmt: fmtEnt, label: "m³", click: { src: "gaz", kind: "conso" } },
+  { col: "gaz-cout", get: (m) => m.gazCout, fmt: fmtCout, label: "Coût (av.tx)", click: { src: "gaz", kind: "cout" } },
+  { col: "gaz-gj", get: (m) => m.gazGj, fmt: fmtEnt, label: "GN (GJ)", click: { src: "gaz", kind: "conso" } },
+  { col: "gaz-kwh", get: (m) => m.gazKwh, fmt: fmtEnt, label: "kWh_équiv.", click: { src: "gaz", kind: "conso" } },
+  { col: "elec-kwh", get: (m) => m.elecKwh, fmt: fmtEnt, label: "kWh", click: { src: "elec", kind: "conso" } },
+  { col: "elec-cout", get: (m) => m.elecCout, fmt: fmtCout, label: "Coût (av.tx)", click: { src: "elec", kind: "cout" } },
+  { col: "elec-gj", get: (m) => m.elecGj, fmt: fmtEnt, label: "ÉLE (GJ)", click: { src: "elec", kind: "conso" } },
+  { col: "tot-kwh", get: (m) => m.totKwh, fmt: fmtEnt, label: "kWh", click: { src: "total", kind: "conso" } },
+  { col: "tot-gj", get: (m) => m.totGj, fmt: fmtEnt, label: "GJ", click: { src: "total", kind: "conso" } },
+  { col: "tot-cout", get: (m) => m.totCout, fmt: fmtCoutTot, label: "Coût totaux", click: { src: "total", kind: "cout" } },
 ];
 
 // Total d'une colonne : somme des mois présents + indicateur « complet » (12 présents).
@@ -974,6 +1196,10 @@ function Section4Bloc({
   onBlur,
   status,
   error,
+  repGaz,
+  repElec,
+  resoudreLigne,
+  onCorriger,
 }: {
   annee: number | null;
   bilan: Bilan | null;
@@ -985,7 +1211,12 @@ function Section4Bloc({
   onBlur: () => void;
   status: ReturnType<typeof useAutosave>;
   error: string | null;
+  repGaz: RepartitionMois[] | null;
+  repElec: RepartitionMois[] | null;
+  resoudreLigne: (src: "gaz" | "elec", compteur: string, debutIso: string, finIso: string) => EditRow | undefined;
+  onCorriger: (r: EditRow, champ: "conso" | "ttc") => void;
 }) {
+  const [celluleOuverte, setCelluleOuverte] = useState<{ i: number; click: ClicCol } | null>(null);
   return (
     <section className="flex flex-col gap-4 rounded-md border border-n200 p-4" data-apercu>
       <div className="flex items-center justify-between">
@@ -1053,7 +1284,12 @@ function Section4Bloc({
                   <tr key={i} data-mois={MOIS[i]} className="text-navy">
                     <td className="border border-n200 px-2 py-1 font-medium">{MOIS_LONG[i]}</td>
                     {COLS.map((c) => (
-                      <S4Cell key={c.col} col={c.col} value={c.fmt(c.get(m))} />
+                      <S4Cell
+                        key={c.col}
+                        col={c.col}
+                        value={c.fmt(c.get(m))}
+                        onClick={c.click ? () => setCelluleOuverte({ i, click: c.click! }) : undefined}
+                      />
                     ))}
                   </tr>
                 ))}
@@ -1072,14 +1308,118 @@ function Section4Bloc({
               </tbody>
             </table>
           </div>
+
+          {celluleOuverte && (
+            <MoisPanneau
+              i={celluleOuverte.i}
+              click={celluleOuverte.click}
+              repGaz={repGaz}
+              repElec={repElec}
+              resoudreLigne={resoudreLigne}
+              onCorriger={onCorriger}
+              onFermer={() => setCelluleOuverte(null)}
+            />
+          )}
         </div>
       )}
     </section>
   );
 }
 
-function S4Cell({ col, value }: { col: string; value: string | null }) {
-  if (value == null)
-    return <td data-col={col} className="border border-n200 bg-amber-tint px-2 py-1 text-warning">manquant</td>;
-  return <td data-col={col} className="border border-n200 px-2 py-1">{value}</td>;
+function S4Cell({ col, value, onClick }: { col: string; value: string | null; onClick?: () => void }) {
+  const base = "border border-n200 px-2 py-1";
+  const inner =
+    value == null ? <span className="text-warning">manquant</span> : value;
+  if (onClick)
+    return (
+      <td data-col={col} className={`${base} ${value == null ? "bg-amber-tint" : ""}`}>
+        <button
+          type="button"
+          onClick={onClick}
+          className="w-full cursor-pointer text-left underline decoration-dotted underline-offset-2 hover:text-info"
+        >
+          {inner}
+        </button>
+      </td>
+    );
+  return <td data-col={col} className={`${base} ${value == null ? "bg-amber-tint text-warning" : ""}`}>{inner}</td>;
+}
+
+// ---------------------------------------------------------------------------
+// Panneau des factures d'un mois (clic sur une cellule du grand tableau). Liste les
+// contributions via repartitionMois() ; « Corriger » renvoie à la facture source.
+function MoisPanneau({
+  i,
+  click,
+  repGaz,
+  repElec,
+  resoudreLigne,
+  onCorriger,
+  onFermer,
+}: {
+  i: number;
+  click: ClicCol;
+  repGaz: RepartitionMois[] | null;
+  repElec: RepartitionMois[] | null;
+  resoudreLigne: (src: "gaz" | "elec", compteur: string, debutIso: string, finIso: string) => EditRow | undefined;
+  onCorriger: (r: EditRow, champ: "conso" | "ttc") => void;
+  onFermer: () => void;
+}) {
+  const iso = (d: Date) => d.toISOString().slice(0, 10);
+  const champ: "conso" | "ttc" = click.kind === "cout" ? "ttc" : "conso";
+  const sources: ("gaz" | "elec")[] = click.src === "total" ? ["gaz", "elec"] : [click.src];
+  const lignes = sources.flatMap((src) => {
+    const rep = (src === "gaz" ? repGaz : repElec)?.[i];
+    return (rep?.contributions ?? []).map((c) => ({ src, c, raison: rep?.raisonManquant }));
+  });
+  const raison = sources
+    .map((src) => (src === "gaz" ? repGaz : repElec)?.[i]?.raisonManquant)
+    .find(Boolean);
+
+  return (
+    <div className="flex flex-col gap-2 rounded-md border border-info bg-info-tint/30 p-4" data-mois-panneau role="dialog" aria-label={`Factures de ${MOIS_LONG[i]}`}>
+      <div className="flex items-center justify-between">
+        <h3 className="text-sm font-semibold text-navy">
+          {MOIS_LONG[i]} — {click.src === "total" ? "énergie totale" : click.src === "gaz" ? "gaz naturel" : "électricité"}
+        </h3>
+        <button type="button" onClick={onFermer} aria-label="Fermer" className="text-xs text-n500 underline">Fermer</button>
+      </div>
+      {lignes.length === 0 ? (
+        <p className="text-sm text-n500">Aucune facture ne couvre ce mois{raison ? ` — ${raison}` : ""}.</p>
+      ) : (
+        <>
+          {raison && <p className="text-xs text-warning">Mois manquant : {raison}</p>}
+          <ul className="flex flex-col gap-2">
+            {lignes.map(({ src, c }, k) => {
+              const row = resoudreLigne(src, c.compteur, iso(c.debut), iso(c.fin));
+              return (
+                <li key={k} className="flex flex-col gap-1 rounded-md border border-n200 bg-n0 p-2 text-xs text-navy">
+                  <span className="font-medium">
+                    {src === "gaz" ? "Gaz" : "Élec"} · compteur {c.compteur || "sans numéro"}
+                  </span>
+                  <span className="text-n500">
+                    {iso(c.debut)} → {iso(c.fin)} · {c.joursDansLeMois} jour(s) sur {c.joursTotaux}
+                  </span>
+                  <span className="tabular-nums">
+                    part conso {nombreFr(c.partConso, 0)} · part coût {montantFr(c.partCout)}
+                  </span>
+                  {row ? (
+                    <button
+                      type="button"
+                      onClick={() => onCorriger(row, champ)}
+                      className="self-start rounded-md border border-navy px-2 py-1 text-xs font-medium text-navy hover:bg-n50"
+                    >
+                      {row.statut === "confirme" ? "Rouvrir et corriger" : "Corriger"}
+                    </button>
+                  ) : (
+                    <span className="text-n400">facture introuvable</span>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </>
+      )}
+    </div>
+  );
 }
