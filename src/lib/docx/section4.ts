@@ -21,6 +21,8 @@ import {
   ShadingType,
   VerticalAlign,
   TableLayoutType,
+  ImageRun,
+  type IImageOptions,
   type IBorderOptions,
 } from "docx";
 import { nombreFr, montantFr } from "@/lib/format";
@@ -30,6 +32,8 @@ import {
   titreTableauBilanDefaut,
 } from "@/lib/energyParams";
 import type { Bilan, BilanMois, Cell } from "@/lib/factures/bilan";
+import { imageSize } from "./imageSize";
+import type { FiguresPng } from "./section4Figures";
 
 const FONT = "Fira Sans";
 const GREY = "D9D9D9";
@@ -206,6 +210,145 @@ function tableauBilan(b: Bilan): Table {
   return s4Table(cols, new Set([1, 5, 8]), rows, SIZE_T3);
 }
 
+// --- Mini-tableaux 4.3.1 / 4.3.2 (petites grilles) ----------------------------------
+// Grille simple : cadre noir, en-têtes gris, verticales internes grises, filets dorés
+// horizontaux entre rangées de données. `head` sur une cellule = fond gris + gras.
+// ponytail: bordures/largeurs approximées d'après le texte du plan ; captures autoritatives
+// à comparer avec Brian (CHECKPOINT étape 6).
+function miniTable(cols: number[], rows: CellSpec[][], size: number): Table {
+  const C = cols.length;
+  const R = rows.length;
+  const trs = rows.map((cells, r) => {
+    const isHeadRow = cells.every((c) => c.head);
+    const top: IBorderOptions = r === 0 ? BLACK(12) : isHeadRow || rows[r - 1].every((c) => c.head) ? BLACK(8) : GOLD;
+    const bottom: IBorderOptions = r === R - 1 ? BLACK(12) : GOLD;
+    let col = 0;
+    const tcs = cells.map((cell) => {
+      const span = cell.span ?? 1;
+      const left = col === 0 ? BLACK(12) : GRAY;
+      const right = col + span >= C ? BLACK(12) : GRAY;
+      col += span;
+      return new TableCell({
+        columnSpan: span > 1 ? span : undefined,
+        verticalAlign: VerticalAlign.CENTER,
+        shading: cell.head ? { type: ShadingType.CLEAR, color: "auto", fill: GREY } : undefined,
+        borders: { top, bottom, left, right },
+        children: cellParas(cell.text.split("\n"), { bold: cell.bold ?? cell.head, size }),
+      });
+    });
+    return new TableRow({ cantSplit: true, children: tcs });
+  });
+  return new Table({
+    columnWidths: cols,
+    width: { size: CONTENT_DXA, type: WidthType.DXA },
+    layout: TableLayoutType.FIXED,
+    alignment: AlignmentType.CENTER,
+    rows: trs,
+  });
+}
+
+// Formats dérivés (pleine précision en entrée, arrondi à l'affichage ; « manquant » défensif).
+const unite = (v: Cell, u: string, dec = 0) => (v == null ? "manquant" : `${nombreFr(v, dec)} ${u}`);
+const pctFr = (v: Cell, dec = 0) => (v == null ? "manquant" : `${nombreFr(v, dec)} %`);
+
+// --- Tableau 4 « Coût moyen d'énergie » (sources en COLONNES) ------------------------
+function tableauCoutMoyen(b: Bilan): Table {
+  const d = b.derive;
+  const cols = [3518, 3000, 3000];
+  const rows: CellSpec[][] = [
+    [{ text: `Année ${b.annee}`, span: 3, head: true }],
+    [{ text: "Source", head: true }, { text: "Électricité", head: true }, { text: "Gaz naturel", head: true }],
+    [{ text: "Consommation annuelle", bold: true }, { text: unite(b.total.elecKwh, "kWh") }, { text: unite(b.total.gazM3, "m³") }],
+    [{ text: "Coût", bold: true }, { text: cout(b.total.elecCout) }, { text: cout(b.total.gazCout) }],
+    [{ text: "Coût moyen", bold: true }, { text: unite(d.coutMoyenElec, "$/kWh", 3) }, { text: unite(d.coutMoyenGaz, "$/m³", 3) }],
+  ];
+  return miniTable(cols, rows, SIZE_T12);
+}
+
+// --- Tableau 5 « Ratio de consommation d'énergie » (+ bloc intensité) ----------------
+// Consommation & GES : valeur + % dans la MÊME cellule (deux lignes, sans trait). Intensités
+// sur superficie confirmée (pi² = brute confirmée ; m² = pi²×0,092903).
+function tableauRatio(b: Bilan): Table {
+  const d = b.derive;
+  const cols = [2518, 2600, 2200, 2200];
+  const consoPct = (v: Cell, u: string, p: Cell) => `${unite(v, u)}\n${pctFr(p)}`;
+  const gesPct = (t: Cell, p: Cell) => `${unite(t, "t", 1)}\n${pctFr(p, 1)}`;
+  const rows: CellSpec[][] = [
+    [
+      { text: "Source", head: true },
+      { text: "Consommation", head: true },
+      { text: "Coûts (av.tx)", head: true },
+      { text: "GES (t CO₂ éq.)", head: true },
+    ],
+    [
+      { text: "Électricité", bold: true },
+      { text: consoPct(b.total.elecKwh, "kWh", d.pctEnergieElec) },
+      { text: cout(b.total.elecCout) },
+      { text: gesPct(d.gesElecT, d.pctGesElec) },
+    ],
+    [
+      { text: "Gaz naturel", bold: true },
+      { text: consoPct(b.total.gazM3, "m³", d.pctEnergieGaz) },
+      { text: cout(b.total.gazCout) },
+      { text: gesPct(d.gesGazT, d.pctGesGaz) },
+    ],
+    [
+      { text: "Énergie totale", bold: true },
+      { text: `${unite(b.total.totGj, "GJ")}\n100 %` },
+      { text: cout(b.total.totCout) },
+      { text: `${unite(d.gesTotalT, "t", 1)}\n100 %` },
+    ],
+    // Bloc intensité : pi² (ligne 1) puis m² (ligne 2) — unités mixtes comme le modèle.
+    [
+      { text: "Intensité", bold: true },
+      { text: unite(d.energieKwhParPi2, "kWh/pi²", 1) },
+      { text: unite(d.coutParPi2, "$/pi²", 1) },
+      { text: unite(d.gesKgParPi2, "kg CO₂ éq./pi²", 1) },
+    ],
+    [
+      { text: "Énergie totale", bold: true },
+      { text: unite(d.energieGjParM2, "GJ/m²", 1) },
+      { text: unite(d.coutParM2, "$/m²", 1) },
+      { text: unite(d.gesKgParM2, "kg CO₂ éq./m²", 1) },
+    ],
+  ];
+  return miniTable(cols, rows, SIZE_T12);
+}
+
+/** Tableau Ratio exportable : bilan complet + facteurs GES (⇒ gesTotalT) + superficie. */
+function ratioDisponible(b: Bilan): boolean {
+  return b.gazComplet && b.elecComplet && b.derive.gesTotalT != null && b.derive.superficiePi2 != null;
+}
+
+// --- Figures (légende TITREFIGURES « Figure N : » auto, au-dessus ; image ×2) --------
+const FIG_W = 620; // px (≈ largeur utile)
+function figureBlocks(legendeTexte: string, png: Buffer): Paragraph[] {
+  const { w, h } = imageSize(png);
+  const height = Math.round((FIG_W * h) / (w || FIG_W));
+  return [
+    new Paragraph({ style: "TITREFIGURES", keepNext: true, children: [new TextRun(legendeTexte)] }),
+    new Paragraph({
+      alignment: AlignmentType.CENTER,
+      keepNext: true,
+      children: [new ImageRun({ data: png, type: "png", transformation: { width: FIG_W, height } } as IImageOptions)],
+    }),
+  ];
+}
+
+// --- Phrases FIXES (Q5, codées en dur, non éditables ; chiffres de construireBilan) --
+// Une annonce ne sort QUE si sa figure/son tableau sort. Apostrophe courbe ’, formats FR.
+// ponytail: formulations à confirmer avec Brian (voir liste d'écarts dans la PR).
+const ANNONCE = {
+  figA: "La figure suivante présente la consommation mensuelle de gaz naturel ainsi que les degrés-jours de chauffage et de climatisation.",
+  figB: "La figure suivante présente la consommation mensuelle d’électricité ainsi que les degrés-jours de chauffage et de climatisation.",
+  figC: "La figure suivante présente l’énergie totale consommée ainsi que les degrés-jours de chauffage et de climatisation.",
+  figD: "La figure suivante présente la répartition des coûts énergétiques.",
+  figE: "La figure suivante présente la répartition de la consommation d’énergie pour l’année de référence.",
+  coutMoyen: "Ainsi, le tableau suivant présente le coût moyen de chaque source d’énergie.",
+  ratio: "Ainsi, le tableau suivant présente le ratio de consommation d’énergie et les émissions de gaz à effet de serre associées.",
+  para431: "Les tarifs d’énergie correspondent au coût moyen payé par unité de consommation pour l’année de référence, taxes en sus.",
+} as const;
+
 // --- Textes (Corpsdetexte, une ligne = un paragraphe ; « - » → puce) ----------------
 function puce(texte: string): Paragraph {
   return new Paragraph({
@@ -232,17 +375,30 @@ function texteParas(texte: string, boldHash = false): Paragraph[] {
 function titre2(texte: string): Paragraph {
   return new Paragraph({ style: "Titre2", children: [new TextRun(texte)] });
 }
+function titre3(texte: string): Paragraph {
+  // 11 pt forcé comme les Titre3 générés (cf. report.ts).
+  return new Paragraph({ style: "Titre3", children: [new TextRun({ text: texte, size: 22 })] });
+}
+/** Paragraphe de phrase fixe (style corps). */
+function phrase(texte: string): Paragraph {
+  return new Paragraph({ style: "Corpsdetexte", children: [new TextRun(texte)] });
+}
 function legende(texte: string): Paragraph {
   // TITRETABLES : « Tableau N : » auto (numérotation Word), au-dessus du tableau, non sécable.
   return new Paragraph({ style: "TITRETABLES", keepNext: true, children: [new TextRun(texte)] });
 }
 
 /**
- * Blocs de la section 4 dans l'ordre §8.2 : intro → 4.1 (titre + texte + légende + tableau gaz)
- * → 4.2 (élec) → 4.3 (bilan). Les titres 4.1–4.3 sont TOUJOURS présents (numérotation auto).
- * Un tableau n'est généré (avec sa légende) que si sa source est complète (§8.6) ; les titres
- * et textes restent dans tous les cas. Texte 4.3 : rempli → exporté ; sinon → section
- * confirmée « bilan » (`bilanSection`), jamais les deux.
+ * Blocs de la section 4 dans l'ordre du modèle (Étape 0) :
+ *   intro (+ provenance fournisseurs) →
+ *   4.1 titre + texte → [tableau gaz] → [annonce + Fig A] →
+ *   4.2 titre + texte → [tableau élec] → [annonce + Fig B] →
+ *   4.3 titre + texte → [tableau bilan] → [annonce + Fig C] → [annonce + Fig D] →
+ *   4.3.1 Titre3 « Tarifs d'énergie » : para fixe → [annonce + tableau Coût moyen] →
+ *   4.3.2 Titre3 « Ratio… » : [para chiffré] → [annonce + tableau Ratio] → [annonce + Fig E].
+ * Titres 4.x et 4.3.1/4.3.2 TOUJOURS présents (numérotation auto, R8). Un tableau/une figure
+ * ne sort que si ses données sont complètes ; l'annonce qui l'introduit suit la même condition.
+ * Texte 4.3 : rempli → exporté ; sinon → section confirmée « bilan » (`bilanSection`).
  */
 export function section4Blocks(opts: {
   bilan: Bilan | null;
@@ -250,12 +406,20 @@ export function section4Blocks(opts: {
   textes: S4Texts;
   titres: Partial<S4Titres>;
   bilanSection?: string;
+  figures?: FiguresPng;
+  fournisseurs?: { elec: string | null; gaz: string | null };
 }): (Paragraph | Table)[] {
   const { bilan, annee, textes, titres } = opts;
+  const fig = opts.figures ?? {};
+  const complet = !!bilan && bilan.gazComplet && bilan.elecComplet;
   const out: (Paragraph | Table)[] = [];
 
   // Intro (sous le Titre1 « Référence énergétique », pas de Titre2).
   out.push(...texteParas(textes.intro));
+  // Provenance : phrase FIXE, seulement si les DEUX fournisseurs sont renseignés (Q5).
+  const f = opts.fournisseurs;
+  if (f?.elec && f?.gaz)
+    out.push(phrase(`Le gaz naturel est fourni par ${f.gaz} et l’électricité par ${f.elec}.`));
 
   // 4.1 Gaz
   out.push(titre2("Consommation gaz naturel"));
@@ -263,6 +427,10 @@ export function section4Blocks(opts: {
   if (bilan?.gazComplet) {
     out.push(legende(titres.gaz?.trim() || TITRE_TABLEAU_GAZ_DEFAUT));
     out.push(tableauGaz(bilan));
+  }
+  if (fig.A) {
+    out.push(phrase(ANNONCE.figA));
+    out.push(...figureBlocks("Consommation de gaz naturel et degrés-jours", fig.A));
   }
 
   // 4.2 Électricité
@@ -272,14 +440,57 @@ export function section4Blocks(opts: {
     out.push(legende(titres.elec?.trim() || TITRE_TABLEAU_ELEC_DEFAUT));
     out.push(tableauElec(bilan));
   }
+  if (fig.B) {
+    out.push(phrase(ANNONCE.figB));
+    out.push(...figureBlocks("Consommation électrique et degrés-jours", fig.B));
+  }
 
   // 4.3 Bilan énergétique
   out.push(titre2("Bilan énergétique"));
   if (textes.s43.trim()) out.push(...texteParas(textes.s43));
   else if (opts.bilanSection?.trim()) out.push(...texteParas(opts.bilanSection, true));
-  if (bilan?.gazComplet && bilan.elecComplet) {
+  if (complet) {
     out.push(legende(titres.bilan?.trim() || titreTableauBilanDefaut(annee)));
-    out.push(tableauBilan(bilan));
+    out.push(tableauBilan(bilan!));
+  }
+  if (fig.C) {
+    out.push(phrase(ANNONCE.figC));
+    out.push(...figureBlocks("Énergie totale consommée et degrés-jours", fig.C));
+  }
+  if (fig.D) {
+    out.push(phrase(ANNONCE.figD));
+    out.push(...figureBlocks("Répartition des coûts énergétiques", fig.D));
+  }
+
+  // 4.3.1 Tarifs d'énergie (coût moyen)
+  out.push(titre3("Tarifs d’énergie"));
+  out.push(phrase(ANNONCE.para431));
+  if (complet) {
+    out.push(phrase(ANNONCE.coutMoyen));
+    out.push(legende("Coût moyen d’énergie pour l’année de référence"));
+    out.push(tableauCoutMoyen(bilan!));
+  }
+
+  // 4.3.2 Ratio de consommation totale d'énergie
+  out.push(titre3("Ratio de consommation totale d’énergie"));
+  if (complet) {
+    const d = bilan!.derive;
+    out.push(
+      phrase(
+        `La consommation totale d’énergie pour l’année de référence a été de ${unite(bilan!.total.elecKwh, "kWh")} d’électricité, ` +
+          `soit ${pctFr(d.pctEnergieElec)} de la consommation totale d’énergie, et de ${unite(bilan!.total.gazM3, "m³")} de gaz naturel, ` +
+          `soit ${pctFr(d.pctEnergieGaz)}.`,
+      ),
+    );
+  }
+  if (bilan && ratioDisponible(bilan)) {
+    out.push(phrase(ANNONCE.ratio));
+    out.push(legende("Ratio de consommation d’énergie pour l’année de référence"));
+    out.push(tableauRatio(bilan));
+  }
+  if (fig.E) {
+    out.push(phrase(ANNONCE.figE));
+    out.push(...figureBlocks("Consommation d’énergie pour l’année de référence", fig.E));
   }
 
   return out;

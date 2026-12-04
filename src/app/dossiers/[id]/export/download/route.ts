@@ -5,6 +5,7 @@ import { buildReport, TEMPLATE_PATH } from "@/lib/docx/report";
 import { chargerDonnees } from "@/lib/report/sourceSnapshot";
 import { sourceHash, estPerime } from "@/lib/ai/sourceData";
 import { section4Blocks } from "@/lib/docx/section4";
+import { figuresSection4 } from "@/lib/docx/section4Figures";
 import { chargerBilan } from "@/lib/report/bilanDossier";
 
 export async function GET(
@@ -123,7 +124,8 @@ export async function GET(
     .eq("project_id", id)
     .maybeSingle();
 
-  const { bilan, annee } = await chargerBilan(supabase, id);
+  const { bilan, annee, dj, fournisseurs } = await chargerBilan(supabase, id);
+  const figures = figuresSection4(bilan, dj);
 
   const bilanSection = (sectionRows ?? []).find(
     (r) => (r.section_types as unknown as { zone?: string } | null)?.zone === "bilan" && r.texte.trim(),
@@ -140,6 +142,8 @@ export async function GET(
     },
     titres: { gaz: es?.titre_tableau_gaz ?? "", elec: es?.titre_tableau_elec ?? "", bilan: es?.titre_apercu ?? "" },
     bilanSection,
+    figures,
+    fournisseurs,
   });
 
   const buffer = await buildReport(project, reportCards, building, sections, section4);

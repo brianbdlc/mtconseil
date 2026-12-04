@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { buildReport, type ReportCard } from "@/lib/docx/report";
 import { section4Blocks } from "@/lib/docx/section4";
+import { figuresSection4 } from "@/lib/docx/section4Figures";
 import { construireBilan } from "@/lib/factures/bilan";
 import type { Normalisation } from "@/lib/factures/normalize";
 import { PCS_DEFAUT_MJ_M3 } from "@/lib/energyParams";
@@ -85,10 +86,20 @@ const normFictif: Normalisation = {
   gaz: GAZ_M3.map((m, i) => ({ consommation: m, cout: GAZ_COUT[i] })),
   elec: ELEC_KWH.map((k, i) => ({ consommation: k, cout: ELEC_COUT[i] })),
 };
-const bilan = construireBilan(normFictif, 2024, PCS_DEFAUT_MJ_M3);
+// Facteurs GES + superficie FICTIFS → tableau Ratio + intensités. Degrés-jours fictifs → Fig A/B/C.
+const bilan = construireBilan(normFictif, 2024, PCS_DEFAUT_MJ_M3, {
+  facteurGesGaz: 1.887, // kg CO₂/m³ (fictif)
+  facteurGesElec: 0.0012, // kg CO₂/kWh (fictif)
+  superficiePi2: 74134,
+});
+const DJ_CHAUFF = [720, 640, 560, 360, 180, 60, 20, 30, 120, 320, 520, 680];
+const DJ_CLIM = [0, 0, 0, 10, 60, 160, 240, 230, 120, 20, 0, 0];
+const figures = figuresSection4(bilan, { chauffage: DJ_CHAUFF, climatisation: DJ_CLIM, annee: 2024 });
 const section4 = section4Blocks({
   bilan,
   annee: 2024,
+  figures,
+  fournisseurs: { elec: "Hydro-Québec", gaz: "Énergir" },
   textes: {
     intro: "Cette section présente la référence de consommation énergétique pour la période du 1er janvier au 31 décembre 2024.",
     s41: "Le gaz naturel est acheminé au bâtiment par un compteur principal. La consommation normalisée est présentée au tableau suivant.",

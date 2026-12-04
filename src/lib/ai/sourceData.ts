@@ -22,6 +22,12 @@ export function batimentTexte(row: unknown): string {
     L.push(`${a.titre.trim() || "Autre"} : ${a.valeur.trim() || "n/d"}${a.unite.trim() ? ` ${a.unite.trim()}` : ""}`);
   L.push(`Électricité : ${afficher(bf.elec)}`);
   L.push(`Gaz : ${afficher(bf.gaz)}`);
+  // Fournisseurs + nb compteurs : seulement si renseignés (Q10 : champ vide → rien).
+  const rempli = (f: typeof bf.elec) => f.etat === "valeur" && f.valeur.trim() !== "";
+  if (rempli(bf.fournisseur_elec)) L.push(`Fournisseur d'électricité : ${afficher(bf.fournisseur_elec)}`);
+  if (rempli(bf.fournisseur_gaz)) L.push(`Fournisseur de gaz : ${afficher(bf.fournisseur_gaz)}`);
+  if (rempli(bf.nb_compteurs_elec)) L.push(`Nombre de compteurs d'électricité : ${afficher(bf.nb_compteurs_elec)}`);
+  if (rempli(bf.nb_compteurs_gaz)) L.push(`Nombre de compteurs de gaz : ${afficher(bf.nb_compteurs_gaz)}`);
   for (const a of bf.autres_energie)
     L.push(`${a.titre.trim() || "Autre"} : ${a.valeur.trim() || "n/d"}${a.unite.trim() ? ` ${a.unite.trim()}` : ""}`);
   if (bf.zones.length) {
