@@ -240,7 +240,12 @@ export type Section4Texts = {
   titreGaz: string;
   titreElec: string;
 };
-export async function saveSection4Texts(projectId: string, v: Section4Texts) {
+// Renvoie le message d'erreur Supabase (au lieu de throw opaque) pour l'afficher EN CLAIR
+// à l'écran (ex. colonne manquante tant que la migration n'est pas appliquée).
+export async function saveSection4Texts(
+  projectId: string,
+  v: Section4Texts,
+): Promise<{ error: string | null }> {
   const supabase = await client();
   const nz = (s: string) => (s.trim() ? s : null);
   const { error } = await supabase.from("energy_settings").upsert(
@@ -256,8 +261,9 @@ export async function saveSection4Texts(projectId: string, v: Section4Texts) {
     },
     { onConflict: "project_id" },
   );
-  if (error) throw error;
+  if (error) return { error: `${error.message}${error.code ? ` (${error.code})` : ""}` };
   revalidatePath(`/dossiers/${projectId}/factures`);
+  return { error: null };
 }
 
 // PCS seul (depuis le bloc gaz d'une facture). Upsert ciblé : n'écrit que la colonne PCS

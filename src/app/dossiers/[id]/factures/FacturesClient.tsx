@@ -198,9 +198,16 @@ export default function FacturesClient({
     await deleteFacture(r.id, projectId);
   }
 
-  // Autosave des textes/titres de la section 4 (débouncé + blur). Indicateur dédié.
-  const s4Status = useAutosave(s4, (v) => saveSection4Texts(projectId, v));
-  const flushS4 = () => saveSection4Texts(projectId, s4);
+  // Autosave des textes/titres de la section 4 (débouncé + blur). L'action renvoie le message
+  // d'erreur Supabase → on l'affiche EN CLAIR (et on relance pour que le hook passe « erreur »).
+  const [s4Error, setS4Error] = useState<string | null>(null);
+  const saveS4 = async (v: Section4Texts) => {
+    const { error } = await saveSection4Texts(projectId, v);
+    setS4Error(error);
+    if (error) throw new Error(error);
+  };
+  const s4Status = useAutosave(s4, saveS4);
+  const flushS4 = () => void saveS4(s4).catch(() => {});
 
   // --- Aperçu normalisé + bilan (client, instantané) ------------------------
   // L'aperçu inclut les BROUILLONS (toutes les factures) pour montrer l'ensemble ; le Word
@@ -308,6 +315,7 @@ export default function FacturesClient({
         onS4={(p) => setS4((x) => ({ ...x, ...p }))}
         onBlur={flushS4}
         status={s4Status}
+        error={s4Error}
       />
     </div>
   );
@@ -506,6 +514,7 @@ function Section4Bloc({
   onS4,
   onBlur,
   status,
+  error,
 }: {
   annee: number | null;
   bilan: Bilan | null;
@@ -516,6 +525,7 @@ function Section4Bloc({
   onS4: (p: Partial<Section4Texts>) => void;
   onBlur: () => void;
   status: ReturnType<typeof useAutosave>;
+  error: string | null;
 }) {
   return (
     <section className="flex flex-col gap-4 rounded-md border border-n200 p-4" data-apercu>
@@ -523,6 +533,12 @@ function Section4Bloc({
         <h2 className="font-display text-lg font-bold text-navy">Section 4 — Référence énergétique (rapport Word)</h2>
         <SaveIndicator status={status} />
       </div>
+
+      {error && (
+        <p className="rounded-md bg-error-tint px-3 py-2 text-sm text-error" role="alert" data-s4-error>
+          Échec de l&apos;enregistrement : {error}
+        </p>
+      )}
 
       <TexteBloc label="Introduction (4)" value={s4.intro} onChange={(v) => onS4({ intro: v })} onBlur={onBlur} />
 
