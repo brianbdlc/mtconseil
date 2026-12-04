@@ -22,6 +22,7 @@ export default function DateInput({
   ariaLabel,
   inputRef,
   onFocusCell,
+  lowConf,
 }: {
   value: string;
   anneeReference: number | null;
@@ -30,6 +31,7 @@ export default function DateInput({
   ariaLabel: string;
   inputRef?: React.Ref<HTMLInputElement>;
   onFocusCell?: () => void;
+  lowConf?: boolean;
 }) {
   const [text, setText] = useState(() => isoVers(value, "jj"));
   const [note, setNote] = useState(() => isoVers(value, "enLettres"));
@@ -87,7 +89,7 @@ export default function DateInput({
               valider();
             }
           }}
-          className="h-10 w-28 rounded-md border border-n200 bg-n0 px-2 text-sm text-navy outline-none focus:border-navy disabled:bg-n50 disabled:text-n500 tabular-nums"
+          className={`h-10 w-28 rounded-md border border-n200 bg-n0 px-2 text-sm text-navy outline-none focus:border-navy disabled:bg-n50 disabled:text-n500 tabular-nums ${lowConf ? "ring-1 ring-warning" : ""}`}
         />
         <input
           type="date"

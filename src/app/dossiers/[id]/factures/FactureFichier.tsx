@@ -2,7 +2,7 @@
 
 import { useEffect, useState, useTransition } from "react";
 import { createClient } from "@/lib/supabase/client";
-import { setFichier, deleteFichier, lireFacturePdf } from "../actions";
+import { setFichier, deleteFichier, lireFacturePdf } from "./actions";
 import type { FactureProposition } from "@/lib/ai/generate";
 
 const BUCKET = "facture-fichiers";

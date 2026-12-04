@@ -10,12 +10,14 @@ import {
   TITRE_TABLEAU_ELEC_DEFAUT,
   titreTableauBilanDefaut,
 } from "@/lib/energyParams";
-import { normaliser, type FactureNorm } from "@/lib/factures/normalize";
+import { normaliser, couverture, type FactureNorm, type MoisCouverture } from "@/lib/factures/normalize";
 import { construireBilan, type Bilan, type BilanMois, type Cell } from "@/lib/factures/bilan";
 import { avertissements } from "@/lib/factures/coherence";
 import { useAutosave } from "@/lib/useAutosave";
 import StatutBadge from "@/components/StatutBadge";
 import DateInput from "./DateInput";
+import FactureFichier from "./FactureFichier";
+import type { FactureProposition } from "@/lib/ai/generate";
 import {
   createFacture,
   updateFacture,
@@ -46,6 +48,7 @@ type EditRow = {
   avtxManuel: boolean;
   puissance: string;
   fichierPath: string | null;
+  fichierType: string | null;
   statut: string;
 };
 
@@ -62,6 +65,7 @@ function fromDb(r: FactureRow): EditRow {
     avtxManuel: r.montant_avtx_manuel ?? false,
     puissance: r.puissance_appelee != null ? String(r.puissance_appelee) : "",
     fichierPath: r.fichier_path ?? null,
+    fichierType: r.fichier_type ?? null,
     statut: r.statut,
   };
 }
@@ -112,6 +116,11 @@ export default function FacturesClient({
   const [titre, setTitre] = useState(initialTitre);
   const [s4, setS4] = useState<Section4Texts>(initialS4);
   const [adding, setAdding] = useState(false);
+  // Ligne sélectionnée (panneau fichier). Champs pré-remplis en basse confiance par l'IA :
+  // anneau ambre `${rowId}:${champ}` jusqu'à vérification humaine. Avertissement de lecture.
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [lowConf, setLowConf] = useState<Set<string>>(new Set());
+  const [lectureWarning, setLectureWarning] = useState<string | null>(null);
 
   // Onglet actif dans l'URL (?onglet=gaz|elec|bilan) : survit au rechargement, pas de route.
   // On met à jour l'URL via history.replaceState → l'état du composant est conservé (pas de
@@ -171,6 +180,50 @@ export default function FacturesClient({
 
   function patch(id: string, p: Partial<EditRow>) {
     setRows((rs) => rs.map((r) => (r.id === id ? appliquer(r, p) : r)));
+    // Édition humaine d'un champ pré-rempli → il est vérifié : on retire l'anneau ambre.
+    setLowConf((s) => {
+      if (![...Object.keys(p)].some((k) => s.has(`${id}:${k}`))) return s;
+      const n = new Set(s);
+      for (const k of Object.keys(p)) n.delete(`${id}:${k}`);
+      return n;
+    });
+  }
+
+  // Pré-remplit la ligne sélectionnée depuis la proposition IA (R5 : vérification ensuite).
+  // Ne change PAS la source : si la source lue ≠ onglet, on avertit sans déplacer la facture.
+  function appliquerLecture(rowId: string, p: FactureProposition) {
+    const num = (v: string | null) => (v == null ? "" : v.replace(".", ","));
+    const champs: Partial<EditRow> = {};
+    if (p.numero_compteur.valeur != null) champs.compteur = p.numero_compteur.valeur;
+    if (p.date_debut.valeur) champs.debut = p.date_debut.valeur;
+    if (p.date_fin.valeur) champs.fin = p.date_fin.valeur;
+    if (p.consommation.valeur != null) champs.conso = num(p.consommation.valeur);
+    if (p.montant_ttc.valeur != null) champs.ttc = num(p.montant_ttc.valeur);
+    if (p.puissance_appelee.valeur != null) champs.puissance = num(p.puissance_appelee.valeur);
+    setRows((rs) => rs.map((r) => (r.id === rowId ? appliquer(r, champs) : r)));
+
+    const map: Record<string, keyof EditRow> = {
+      numero_compteur: "compteur",
+      date_debut: "debut",
+      date_fin: "fin",
+      consommation: "conso",
+      montant_ttc: "ttc",
+      puissance_appelee: "puissance",
+    };
+    const low = new Set<string>();
+    for (const [champ, k] of Object.entries(map)) {
+      const c = p[champ as keyof FactureProposition];
+      if (c.valeur != null && c.confiance === "basse") low.add(`${rowId}:${k}`);
+    }
+    setLowConf(low);
+
+    const lue = p.source.valeur;
+    const row = rows.find((r) => r.id === rowId);
+    setLectureWarning(
+      (lue === "gaz" || lue === "elec") && row && lue !== row.source
+        ? `La facture lue semble être « ${lue === "gaz" ? "gaz" : "électricité"} », mais elle est dans l'onglet « ${row.source === "gaz" ? "gaz" : "électricité"} ». Déplacez-la au besoin ; la source n'a pas été changée.`
+        : null,
+    );
   }
   // Applique un patch + propose montant av.tx = ttc ÷ taux tant que non corrigé.
   function appliquer(r: EditRow, p: Partial<EditRow>): EditRow {
@@ -354,56 +407,75 @@ export default function FacturesClient({
           error={s4Error}
         />
       ) : (
-        <div className="flex flex-col gap-5" data-onglet={source}>
-          {/* Avertissements de cohérence de CETTE source (non bloquants) */}
-          {(source === "gaz" ? avertsGaz : avertsElec).length > 0 && (
-            <div className="flex flex-col gap-1 rounded-md bg-amber-tint p-3 text-sm text-warning" role="alert">
-              {(source === "gaz" ? avertsGaz : avertsElec).map((a, i) => (
-                <span key={i}>⚠ {a}</span>
-              ))}
-            </div>
-          )}
+        <div className="flex flex-col gap-5 lg:flex-row lg:items-start" data-onglet={source}>
+          <div className="flex min-w-0 flex-1 flex-col gap-5">
+            {/* Avertissements de cohérence de CETTE source (non bloquants) */}
+            {(source === "gaz" ? avertsGaz : avertsElec).length > 0 && (
+              <div className="flex flex-col gap-1 rounded-md bg-amber-tint p-3 text-sm text-warning" role="alert">
+                {(source === "gaz" ? avertsGaz : avertsElec).map((a, i) => (
+                  <span key={i}>⚠ {a}</span>
+                ))}
+              </div>
+            )}
 
-          {groupes.length === 0 ? (
-            <p className="text-sm text-n500">
-              Aucune facture de {source === "gaz" ? "gaz" : "l’électricité"}. Ajoutez un compteur pour commencer.
-            </p>
-          ) : (
-            groupes.map((g) => (
-              <CompteurBloc
-                key={g.compteur || "__sans__"}
-                source={source}
-                compteur={g.compteur}
-                rows={g.rows}
-                anneeReference={anneeNum}
-                adding={adding}
-                onRename={(nouveau) => renommerCompteur(source, g.compteur, nouveau)}
-                onPatch={patch}
-                onConfirm={confirmer}
-                onRouvrir={rouvrir}
-                onDelete={supprimer}
-                onAjouter={() => {
-                  const last = g.rows[g.rows.length - 1];
-                  return ajouterLigne(source, g.compteur, last?.fin ? lendemain(last.fin) : null);
-                }}
-                onTabCreate={async () => {
-                  const last = g.rows[g.rows.length - 1];
-                  const id = await ajouterLigne(source, g.compteur, last?.fin ? lendemain(last.fin) : null);
-                  if (id) pendingFocus.current = id;
-                }}
-                registerDebutRef={(id, el) => debutRefs.current.set(id, el)}
-              />
-            ))
-          )}
+            {groupes.length === 0 ? (
+              <p className="text-sm text-n500">
+                Aucune facture de {source === "gaz" ? "gaz" : "l’électricité"}. Ajoutez un compteur pour commencer.
+              </p>
+            ) : (
+              groupes.map((g) => (
+                <CompteurBloc
+                  key={g.compteur || "__sans__"}
+                  source={source}
+                  compteur={g.compteur}
+                  rows={g.rows}
+                  annee={anneeNum}
+                  anneeReference={anneeNum}
+                  adding={adding}
+                  selectedId={selectedId}
+                  lowConf={lowConf}
+                  onSelect={setSelectedId}
+                  onRename={(nouveau) => renommerCompteur(source, g.compteur, nouveau)}
+                  onPatch={patch}
+                  onConfirm={confirmer}
+                  onRouvrir={rouvrir}
+                  onDelete={supprimer}
+                  onAjouter={() => {
+                    const last = g.rows[g.rows.length - 1];
+                    return ajouterLigne(source, g.compteur, last?.fin ? lendemain(last.fin) : null);
+                  }}
+                  onTabCreate={async () => {
+                    const last = g.rows[g.rows.length - 1];
+                    const id = await ajouterLigne(source, g.compteur, last?.fin ? lendemain(last.fin) : null);
+                    if (id) pendingFocus.current = id;
+                  }}
+                  registerDebutRef={(id, el) => debutRefs.current.set(id, el)}
+                />
+              ))
+            )}
 
-          <button
-            type="button"
-            onClick={() => ajouterCompteur(source)}
-            disabled={adding}
-            className="h-11 self-start rounded-md border border-navy px-4 text-sm font-medium text-navy hover:bg-n50 disabled:opacity-50"
-          >
-            + Ajouter un compteur
-          </button>
+            <button
+              type="button"
+              onClick={() => ajouterCompteur(source)}
+              disabled={adding}
+              className="h-11 self-start rounded-md border border-navy px-4 text-sm font-medium text-navy hover:bg-n50 disabled:opacity-50"
+            >
+              + Ajouter un compteur
+            </button>
+          </div>
+
+          {/* Panneau fichier de la ligne sélectionnée (US-32 + lecture IA 7b) */}
+          <aside className="w-full lg:sticky lg:top-4 lg:w-[380px] lg:shrink-0">
+            <FacturePanneau
+              projectId={projectId}
+              row={rows.find((r) => r.id === selectedId) ?? null}
+              warning={lectureWarning}
+              onFichier={(path, type) => {
+                setRows((rs) => rs.map((r) => (r.id === selectedId ? { ...r, fichierPath: path, fichierType: type } : r)));
+              }}
+              onLecture={(p) => selectedId && appliquerLecture(selectedId, p)}
+            />
+          </aside>
         </div>
       )}
     </div>
@@ -432,8 +504,12 @@ function CompteurBloc({
   source,
   compteur,
   rows,
+  annee,
   anneeReference,
   adding,
+  selectedId,
+  lowConf,
+  onSelect,
   onRename,
   onPatch,
   onConfirm,
@@ -446,8 +522,12 @@ function CompteurBloc({
   source: "gaz" | "elec";
   compteur: string;
   rows: EditRow[];
+  annee: number | null;
   anneeReference: number | null;
   adding: boolean;
+  selectedId: string | null;
+  lowConf: Set<string>;
+  onSelect: (id: string) => void;
   onRename: (nouveau: string) => void;
   onPatch: (id: string, p: Partial<EditRow>) => void;
   onConfirm: (r: EditRow) => void;
@@ -461,6 +541,22 @@ function CompteurBloc({
   // réinitialise `num` ; pas de synchronisation d'effet nécessaire.
   const [num, setNum] = useState(compteur);
   const grid = source === "elec" ? GRID_ELEC : GRID_GAZ;
+
+  // Bande de couverture 12 mois (inclut les brouillons) via la fonction pure partagée.
+  const cov = useMemo(() => {
+    if (annee == null) return null;
+    const fn: FactureNorm[] = rows
+      .filter((r) => r.debut && r.fin)
+      .map((r) => ({
+        source,
+        compteur,
+        debut: new Date(`${r.debut}T00:00:00Z`),
+        fin: new Date(`${r.fin}T00:00:00Z`),
+        consommation: parseNombreFr(r.conso),
+        coutAvtx: parseNombreFr(r.avtx),
+      }));
+    return couverture(fn, source, annee);
+  }, [rows, source, compteur, annee]);
 
   return (
     <section className="flex flex-col gap-3 rounded-md border border-n200 bg-n0 p-3" data-compteur={compteur || "sans-numero"}>
@@ -477,6 +573,8 @@ function CompteurBloc({
         />
         <span className="text-xs text-n500">{rows.length} facture{rows.length > 1 ? "s" : ""}</span>
       </div>
+
+      {cov && <Bande cov={cov} />}
 
       {/* En-tête de colonnes (desktop) */}
       <div className={`hidden gap-2 px-0 text-[11px] font-medium text-n500 md:grid ${grid}`}>
@@ -500,6 +598,9 @@ function CompteurBloc({
             anneeReference={anneeReference}
             jours={joursPeriode(r)}
             isLast={i === rows.length - 1}
+            selected={selectedId === r.id}
+            lowConf={lowConf}
+            onSelect={() => onSelect(r.id)}
             onPatch={(p) => onPatch(r.id, p)}
             onConfirm={() => onConfirm(r)}
             onRouvrir={() => onRouvrir(r)}
@@ -531,6 +632,9 @@ function FactureLigne({
   anneeReference,
   jours,
   isLast,
+  selected,
+  lowConf,
+  onSelect,
   onPatch,
   onConfirm,
   onRouvrir,
@@ -544,6 +648,9 @@ function FactureLigne({
   anneeReference: number | null;
   jours: number | null;
   isLast: boolean;
+  selected: boolean;
+  lowConf: Set<string>;
+  onSelect: () => void;
   onPatch: (p: Partial<EditRow>) => void;
   onConfirm: () => void;
   onRouvrir: () => void;
@@ -552,8 +659,9 @@ function FactureLigne({
   registerDebutRef: (el: HTMLInputElement | null) => void;
 }) {
   const locked = r.statut === "confirme";
-  const inp =
-    "h-10 w-full rounded-md border border-n200 bg-n0 px-2 text-sm text-navy outline-none focus:border-navy disabled:bg-n50 disabled:text-n500 tabular-nums";
+  const low = (f: keyof EditRow) => lowConf.has(`${r.id}:${f}`);
+  const inp = (f: keyof EditRow) =>
+    `h-10 w-full rounded-md border border-n200 bg-n0 px-2 text-sm text-navy outline-none focus:border-navy disabled:bg-n50 disabled:text-n500 tabular-nums ${low(f) ? "ring-1 ring-warning" : ""}`;
   // Tab sur la dernière case de la dernière ligne (non vide) → crée une ligne.
   const onLastKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "Tab" && !e.shiftKey && isLast && !locked && rowHasData(r)) {
@@ -565,7 +673,10 @@ function FactureLigne({
   return (
     <li
       data-facture-row
-      className={`grid grid-cols-1 items-start gap-x-3 gap-y-2 rounded-md border border-n100 p-2 md:gap-2 md:border-0 md:p-0 ${grid}`}
+      data-selected={selected || undefined}
+      onFocusCapture={onSelect}
+      onClick={onSelect}
+      className={`grid grid-cols-1 items-start gap-x-3 gap-y-2 rounded-md border p-2 md:gap-2 md:p-1 ${selected ? "border-info bg-info-tint/40" : "border-n100 md:border-transparent"} ${grid}`}
     >
       <Cell label="Début">
         <DateInput
@@ -575,6 +686,7 @@ function FactureLigne({
           onChange={(iso) => onPatch({ debut: iso })}
           ariaLabel="Début de période"
           inputRef={registerDebutRef}
+          lowConf={low("debut")}
         />
       </Cell>
       <Cell label="Fin">
@@ -584,6 +696,7 @@ function FactureLigne({
           disabled={locked}
           onChange={(iso) => onPatch({ fin: iso })}
           ariaLabel="Fin de période"
+          lowConf={low("fin")}
         />
       </Cell>
       <Cell label="Jours">
@@ -592,7 +705,7 @@ function FactureLigne({
         </span>
       </Cell>
       <Cell label={source === "gaz" ? "Conso (m³)" : "Conso (kWh)"}>
-        <input aria-label="Consommation" value={r.conso} inputMode="decimal" disabled={locked} onChange={(e) => onPatch({ conso: e.target.value })} className={inp} />
+        <input aria-label="Consommation" value={r.conso} inputMode="decimal" disabled={locked} onChange={(e) => onPatch({ conso: e.target.value })} className={inp("conso")} />
       </Cell>
       <Cell label="Total taxes incl. ($)">
         <input
@@ -602,7 +715,7 @@ function FactureLigne({
           disabled={locked}
           onChange={(e) => onPatch({ ttc: e.target.value })}
           onKeyDown={source === "gaz" ? onLastKeyDown : undefined}
-          className={inp}
+          className={inp("ttc")}
         />
       </Cell>
       <Cell label="Av. taxes ($)">
@@ -614,7 +727,7 @@ function FactureLigne({
             tabIndex={-1}
             disabled={locked}
             onChange={(e) => onPatch({ avtx: e.target.value, avtxManuel: true })}
-            className={inp}
+            className={inp("avtx")}
           />
           {r.avtxManuel && r.ttc.trim() && !locked && (
             <button type="button" tabIndex={-1} aria-label="Recalculer le montant avant taxes" onClick={() => onPatch({ avtxManuel: false, avtx: parseNombreFr(r.ttc) != null ? nombreFr(parseNombreFr(r.ttc)! / TAUX_TAXE, 2) : "" })} className="text-xs text-info underline">↺</button>
@@ -631,7 +744,7 @@ function FactureLigne({
             disabled={locked}
             onChange={(e) => onPatch({ puissance: e.target.value })}
             onKeyDown={onLastKeyDown}
-            className={inp}
+            className={inp("puissance")}
           />
         </Cell>
       )}
@@ -653,6 +766,114 @@ function Cell({ label, children, className }: { label: string; children: React.R
     <div className={`flex flex-col gap-1 ${className ?? ""}`}>
       <span className="text-[11px] font-medium text-n500 md:hidden">{label}</span>
       {children}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Bande de couverture 12 mois d'un compteur. Jamais la couleur seule (a11y) : icône + texte.
+type EtatBande = "vert" | "ambre" | "rouge";
+function etatBande(c: MoisCouverture): EtatBande {
+  if (c.chevauchement) return "rouge";
+  if (c.trou || !c.couvertConso || !c.couvertCout) return "ambre";
+  return "vert";
+}
+function raisonBande(c: MoisCouverture, e: EtatBande): string {
+  if (e === "rouge") return "chevauchement de périodes";
+  if (c.trou) return `${c.jours - c.joursCouverts} jour(s) non couvert(s)`;
+  if (!c.couvertConso && !c.couvertCout) return "consommation et coût manquants";
+  if (!c.couvertConso) return "consommation manquante";
+  return "coût manquant";
+}
+function Bande({ cov }: { cov: MoisCouverture[] }) {
+  const details = cov
+    .map((c, i) => ({ i, c, e: etatBande(c) }))
+    .filter((x) => x.e !== "vert");
+  return (
+    <div className="flex flex-col gap-1">
+      <div className="grid grid-cols-12 gap-0.5" role="group" aria-label="Couverture des 12 mois">
+        {cov.map((c, i) => {
+          const e = etatBande(c);
+          const cls =
+            e === "vert"
+              ? "bg-success-tint text-success"
+              : e === "ambre"
+                ? "bg-amber-tint text-warning"
+                : "bg-error-tint text-error";
+          const icon = e === "vert" ? "✓" : e === "ambre" ? "!" : "✕";
+          const mot = e === "vert" ? "complet" : e === "ambre" ? "incomplet" : "chevauchement";
+          return (
+            <div
+              key={i}
+              data-mois-bande={MOIS[i]}
+              data-etat={e}
+              title={`${MOIS_LONG[i]} : ${mot}`}
+              className={`flex flex-col items-center rounded-sm px-0.5 py-1 text-[10px] font-medium leading-tight ${cls}`}
+            >
+              <span>{MOIS[i]}</span>
+              <span aria-hidden>{icon}</span>
+              <span className="sr-only">{mot}</span>
+            </div>
+          );
+        })}
+      </div>
+      {details.length > 0 && (
+        <ul className="flex flex-col gap-0.5 text-[11px] text-n500">
+          {details.map(({ i, c, e }) => (
+            <li key={i}>
+              {MOIS_LONG[i]} : {raisonBande(c, e)}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Panneau fichier de la ligne sélectionnée : réutilise FactureFichier (téléversement,
+// zoom/rotation, « Lire la facture (IA) ») ; la lecture pré-remplit la ligne sélectionnée.
+function FacturePanneau({
+  projectId,
+  row,
+  warning,
+  onFichier,
+  onLecture,
+}: {
+  projectId: string;
+  row: EditRow | null;
+  warning: string | null;
+  onFichier: (path: string | null, type: string | null) => void;
+  onLecture: (p: FactureProposition) => void;
+}) {
+  if (!row)
+    return (
+      <div className="rounded-md border border-dashed border-n200 p-4 text-sm text-n500">
+        Sélectionnez une facture (clic ou tabulation) pour voir ou téléverser son fichier.
+      </div>
+    );
+  const locked = row.statut === "confirme";
+  return (
+    <div className="flex flex-col gap-2" data-panneau-fichier>
+      <div className="text-xs text-n500">
+        Fichier de la facture sélectionnée{row.compteur ? ` (compteur ${row.compteur})` : ""}
+      </div>
+      {warning && (
+        <p className="rounded-md bg-amber-tint px-3 py-2 text-xs text-warning" role="alert">
+          ⚠ {warning}
+        </p>
+      )}
+      <FactureFichier
+        key={row.id}
+        factureId={row.id}
+        projectId={projectId}
+        disabled={locked}
+        path={row.fichierPath}
+        type={row.fichierType}
+        onChange={onFichier}
+        onLecture={onLecture}
+      />
+      {locked && <p className="text-xs text-success">Facture confirmée — fichier consultable, non modifiable.</p>}
     </div>
   );
 }

@@ -23,7 +23,7 @@ export default async function FacturesPage({
       .maybeSingle(),
     supabase
       .from("factures")
-      .select("id, source, numero_compteur, date_debut, date_fin, consommation, montant_ttc, montant_avtx, montant_avtx_manuel, puissance_appelee, fichier_path, statut, position")
+      .select("id, source, numero_compteur, date_debut, date_fin, consommation, montant_ttc, montant_avtx, montant_avtx_manuel, puissance_appelee, fichier_path, fichier_type, statut, position")
       .eq("project_id", id)
       .order("position", { ascending: true }),
   ]);
