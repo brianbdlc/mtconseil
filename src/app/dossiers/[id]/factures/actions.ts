@@ -35,7 +35,7 @@ async function client() {
 
 // Colonnes relues par la liste inline (une par facture).
 const COLS =
-  "id, source, numero_compteur, date_debut, date_fin, consommation, montant_ttc, montant_avtx, montant_avtx_manuel, puissance_appelee, fichier_path, statut, position";
+  "id, source, numero_compteur, date_debut, date_fin, consommation, montant_ttc, montant_avtx, montant_avtx_manuel, puissance_appelee, fichier_path, fichier_type, statut, position";
 
 export type FactureRow = {
   id: string;
@@ -49,6 +49,7 @@ export type FactureRow = {
   montant_avtx_manuel: boolean;
   puissance_appelee: number | null;
   fichier_path: string | null;
+  fichier_type: string | null;
   statut: string;
   position: number;
 };

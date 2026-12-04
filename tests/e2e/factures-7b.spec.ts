@@ -23,23 +23,25 @@ test.describe("Factures 7b — lecture PDF assistée (local + IA)", () => {
     projectId = "";
   });
 
-  test("téléverse un PDF → « Lire la facture (IA) » pré-remplit le brouillon", async ({ page }) => {
+  test("téléverse un PDF → « Lire la facture (IA) » pré-remplit la ligne sélectionnée", async ({ page }) => {
     projectId = await seedProject(a, `7b-${Date.now()}`);
     await setEnergySettings(a, projectId, { annee: 2026, pcs: 37.89 });
-    // Brouillon vide : la lecture doit le remplir.
-    const { data: fac, error } = await a
+    // Brouillon vide dans l'onglet Gaz : la lecture doit le remplir.
+    const { error } = await a
       .from("factures")
-      .insert({ project_id: projectId, position: 0, source: "gaz" })
-      .select("id")
-      .single();
+      .insert({ project_id: projectId, position: 0, source: "gaz" });
     if (error) throw error;
 
-    await page.goto(`/dossiers/${projectId}/factures/${fac.id}`);
+    await page.goto(`/dossiers/${projectId}/factures?onglet=gaz`);
+
+    // Sélectionner la ligne → le panneau fichier s'affiche.
+    const row = page.locator("[data-facture-row]").first();
+    await row.click();
 
     // Pas de bouton tant qu'aucun PDF n'est présent.
     await expect(page.getByRole("button", { name: /Lire la facture/ })).toHaveCount(0);
 
-    // Téléversement du PDF (input caché dans FactureFichier).
+    // Téléversement du PDF (input caché dans le panneau FactureFichier).
     await page.locator('input[type="file"]').setInputFiles(PDF);
 
     // Le bouton apparaît une fois le fichier PDF enregistré.
@@ -51,11 +53,10 @@ test.describe("Factures 7b — lecture PDF assistée (local + IA)", () => {
     await expect(page.getByRole("button", { name: /Lecture de la facture…/ })).toBeVisible();
     await expect(lire).toBeEnabled({ timeout: 120_000 });
 
-    // Le brouillon est pré-rempli : source gaz + consommation + TTC numériques > 0.
-    await expect(page.locator("select")).toHaveValue("gaz");
-    const conso = page.getByLabel(/Consommation/);
-    const ttc = page.getByLabel(/Montant taxes incluses/);
-    const avtx = page.getByLabel(/Montant avant taxes/);
+    // La ligne sélectionnée est pré-remplie : consommation + TTC numériques > 0.
+    const conso = row.getByLabel("Consommation");
+    const ttc = row.getByLabel("Montant taxes incluses");
+    const avtx = row.getByLabel("Montant avant taxes");
 
     const num = (s: string) => parseFloat(s.replace(/\s/g, "").replace(",", "."));
     const consoV = num(await conso.inputValue());
