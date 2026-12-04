@@ -2,6 +2,7 @@
 // Fixtures aux résultats calculés à la main. Année 2023 (non bissextile).
 import assert from "node:assert/strict";
 import { normaliser, type FactureNorm } from "./normalize.ts";
+import { avertissements } from "./coherence.ts";
 
 const d = (s: string) => new Date(`${s}T00:00:00Z`);
 const gaz = (
@@ -99,6 +100,81 @@ const gaz = (
   );
   assert.equal(n.gaz[3].consommation, null);
   assert.equal(n.gaz[3].cout, 1200);
+}
+
+// (COMPTEURS-a) Couverture PAR compteur : C1 couvre toute l'année, C2 seulement jan+fév.
+//   Un mois n'est complet que si TOUS les compteurs le couvrent → mars→déc manquants
+//   (C1 seul ne suffit plus — c'était le bug fusionnant les compteurs).
+{
+  const c1 = Array.from({ length: 12 }, (_, m) =>
+    gaz(
+      new Date(Date.UTC(2023, m, 1)).toISOString().slice(0, 10),
+      new Date(Date.UTC(2023, m + 1, 0)).toISOString().slice(0, 10),
+      100,
+      10,
+      "C1",
+    ),
+  );
+  const c2 = [0, 1].map((m) =>
+    gaz(
+      new Date(Date.UTC(2023, m, 1)).toISOString().slice(0, 10),
+      new Date(Date.UTC(2023, m + 1, 0)).toISOString().slice(0, 10),
+      50,
+      5,
+      "C2",
+    ),
+  );
+  const n = normaliser([...c1, ...c2], 2023);
+  assert.equal(n.gaz[0].consommation, 150); // janvier : C1 100 + C2 50
+  assert.equal(n.gaz[1].consommation, 150); // février : C1 100 + C2 50
+  assert.equal(n.gaz[0].cout, 15);
+  for (let m = 2; m < 12; m++) {
+    assert.equal(n.gaz[m].consommation, null, `mois ${m} doit être manquant (C2 absent)`);
+    assert.equal(n.gaz[m].cout, null);
+  }
+}
+
+// (COMPTEURS-b) Chevauchement même compteur : facture annuelle + facture de mars (compteur A)
+//   → mars compté en double (≥2) → manquant, jamais la somme double-comptée. Les autres mois
+//   (comptés une fois par la facture annuelle) restent présents. Avertissement nommant A.
+{
+  const factures = [
+    gaz("2023-01-01", "2023-12-31", 1200, 1200, "A"),
+    gaz("2023-03-01", "2023-03-31", 300, 300, "A"),
+  ];
+  const n = normaliser(factures, 2023);
+  assert.equal(n.gaz[2].consommation, null); // mars : chevauchement → manquant
+  assert.equal(n.gaz[2].cout, null);
+  assert.notEqual(n.gaz[0].consommation, null); // janvier : couvert une fois → présent
+  assert.notEqual(n.gaz[11].consommation, null); // décembre : présent
+
+  const av = avertissements(factures, 2023);
+  assert.ok(
+    av.some((m) => m.includes("Chevauchement") && m.includes("compteur « A »")),
+    "avertissement de chevauchement nommant le compteur A",
+  );
+}
+
+// (COMPTEURS-c) Compteur mélangé : une facture avec n° et une sans → avertissement dédié.
+{
+  const av = avertissements(
+    [gaz("2023-01-01", "2023-06-30", 10, 1, "A"), gaz("2023-07-01", "2023-12-31", 10, 1, "")],
+    2023,
+  );
+  assert.ok(av.some((m) => m.includes("Numéro de compteur présent")), "avertissement compteur mélangé");
+}
+
+// (COMPTEURS-d) `retenue: false` : facture exclue de la couverture et des montants, mais son
+//   compteur reste dans la liste → rend la source incomplète tant qu'il n'est pas retenu.
+{
+  const n = normaliser(
+    [
+      gaz("2023-01-01", "2023-12-31", 1200, 1200, "A"),
+      { source: "gaz", compteur: "B", debut: d("2023-01-01"), fin: d("2023-12-31"), consommation: 600, coutAvtx: 600, retenue: false },
+    ],
+    2023,
+  );
+  for (let m = 0; m < 12; m++) assert.equal(n.gaz[m].consommation, null, `mois ${m} manquant (compteur B non retenu)`);
 }
 
 console.log("factures/normalize OK");
