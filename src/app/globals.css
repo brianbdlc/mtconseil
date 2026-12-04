@@ -5,6 +5,7 @@
   --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
   --font-mono: var(--font-geist-mono), ui-monospace, monospace;
   --font-display: var(--font-cabinet), var(--font-geist-sans), sans-serif;
+  --font-fira: var(--font-fira), var(--font-geist-sans), sans-serif;
 
   /* Marque — amber (action + attention) */
   --color-amber: #f8b436;
