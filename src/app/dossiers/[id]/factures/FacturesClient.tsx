@@ -3,10 +3,17 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { parseNombreFr, nombreFr, montantFr } from "@/lib/format";
-import { m3ToGj, gjToKwh, kwhToGj } from "@/lib/units";
-import { TAUX_TAXE, PCS_DEFAUT_MJ_M3 } from "@/lib/energyParams";
-import { normaliser, type FactureNorm, type Normalisation } from "@/lib/factures/normalize";
+import {
+  TAUX_TAXE,
+  PCS_DEFAUT_MJ_M3,
+  TITRE_TABLEAU_GAZ_DEFAUT,
+  TITRE_TABLEAU_ELEC_DEFAUT,
+  titreTableauBilanDefaut,
+} from "@/lib/energyParams";
+import { normaliser, type FactureNorm } from "@/lib/factures/normalize";
+import { construireBilan, type Bilan, type BilanMois, type Cell } from "@/lib/factures/bilan";
 import { avertissements } from "@/lib/factures/coherence";
+import { useAutosave } from "@/lib/useAutosave";
 import StatutBadge from "@/components/StatutBadge";
 import DateInput from "./DateInput";
 import {
@@ -16,8 +23,10 @@ import {
   setStatut as setStatutAction,
   deleteFacture,
   saveEnergySettings,
+  saveSection4Texts,
   type FactureRow,
   type FacturePayload,
+  type Section4Texts,
 } from "./actions";
 
 const MOIS = ["Jan","Fév","Mar","Avr","Mai","Juin","Juil","Août","Sep","Oct","Nov","Déc"];
@@ -85,17 +94,20 @@ export default function FacturesClient({
   initialPcs,
   initialAnnee,
   initialTitre,
+  initialS4,
 }: {
   projectId: string;
   initialRows: FactureRow[];
   initialPcs: number;
   initialAnnee: number | null;
   initialTitre: string;
+  initialS4: Section4Texts;
 }) {
   const [rows, setRows] = useState<EditRow[]>(initialRows.map(fromDb));
   const [pcs, setPcs] = useState(String(initialPcs));
   const [annee, setAnnee] = useState(initialAnnee != null ? String(initialAnnee) : "");
   const [titre, setTitre] = useState(initialTitre);
+  const [s4, setS4] = useState<Section4Texts>(initialS4);
   const [adding, setAdding] = useState(false);
 
   const anneeNum = /^\d{4}$/.test(annee) ? +annee : null;
@@ -186,9 +198,23 @@ export default function FacturesClient({
     await deleteFacture(r.id, projectId);
   }
 
-  // --- Aperçu normalisé (client, instantané) --------------------------------
-  const { norm, averts } = useMemo(() => {
-    if (anneeNum == null) return { norm: null, averts: [] as string[] };
+  // Autosave des textes/titres de la section 4 (débouncé + blur). L'action renvoie le message
+  // d'erreur Supabase → on l'affiche EN CLAIR (et on relance pour que le hook passe « erreur »).
+  const [s4Error, setS4Error] = useState<string | null>(null);
+  const saveS4 = async (v: Section4Texts) => {
+    const { error } = await saveSection4Texts(projectId, v);
+    setS4Error(error);
+    if (error) throw new Error(error);
+  };
+  const s4Status = useAutosave(s4, saveS4);
+  const flushS4 = () => void saveS4(s4).catch(() => {});
+
+  // --- Aperçu normalisé + bilan (client, instantané) ------------------------
+  // L'aperçu inclut les BROUILLONS (toutes les factures) pour montrer l'ensemble ; le Word
+  // n'utilisera que les confirmées (note affichée). Une seule source du dérivé : construireBilan.
+  const brouillons = rows.filter((r) => r.statut !== "confirme").length;
+  const { bilan, averts } = useMemo(() => {
+    if (anneeNum == null) return { bilan: null as Bilan | null, averts: [] as string[] };
     const input: FactureNorm[] = rows
       .filter((r) => r.debut && r.fin)
       .map((r) => ({
@@ -199,8 +225,11 @@ export default function FacturesClient({
         consommation: parseNombreFr(r.conso),
         coutAvtx: parseNombreFr(r.avtx),
       }));
-    return { norm: normaliser(input, anneeNum), averts: avertissements(input, anneeNum) };
-  }, [rows, anneeNum]);
+    return {
+      bilan: construireBilan(normaliser(input, anneeNum), anneeNum, pcsNum),
+      averts: avertissements(input, anneeNum),
+    };
+  }, [rows, anneeNum, pcsNum]);
 
   return (
     <div className="flex flex-col gap-6">
@@ -275,8 +304,19 @@ export default function FacturesClient({
         </div>
       )}
 
-      {/* Aperçu 12 mois normalisés */}
-      <Apercu norm={norm} annee={anneeNum} pcs={pcsNum} titre={titre} onTitre={setTitre} />
+      {/* Section 4 — Référence énergétique (textes + titres + grand tableau) */}
+      <Section4Bloc
+        annee={anneeNum}
+        bilan={bilan}
+        brouillons={brouillons}
+        titre={titre}
+        onTitre={setTitre}
+        s4={s4}
+        onS4={(p) => setS4((x) => ({ ...x, ...p }))}
+        onBlur={flushS4}
+        status={s4Status}
+        error={s4Error}
+      />
     </div>
   );
 }
@@ -380,92 +420,207 @@ function FactureBloc({
 }
 
 // ---------------------------------------------------------------------------
-function Apercu({ norm, annee, pcs, titre, onTitre }: { norm: Normalisation | null; annee: number | null; pcs: number; titre: string; onTitre: (v: string) => void }) {
-  if (annee == null)
-    return (
-      <section className="flex flex-col gap-2">
-        <h3 className="font-display text-base font-bold text-navy">Aperçu — 12 mois normalisés</h3>
-        <p className="text-sm text-n500">Choisissez une année de référence pour voir la normalisation.</p>
-      </section>
-    );
+// Section 4 : textes rédigés à la main + grand tableau (= tableau 3 du rapport). Le tableau
+// lit construireBilan — l'écran et le Word partagent la même source (R6/R7).
+const MOIS_LONG = [
+  "Janvier","Février","Mars","Avril","Mai","Juin",
+  "Juillet","Août","Septembre","Octobre","Novembre","Décembre",
+];
+const NBSP = " ";
+const fmtEnt = (v: Cell) => (v == null ? null : nombreFr(v, 0));
+const fmtCout = (v: Cell) => (v == null ? null : montantFr(v)); // 2 déc. + « $ »
+const fmtCoutTot = (v: Cell) => (v == null ? null : `${nombreFr(v, 0)}${NBSP}$`); // entier + « $ »
 
-  const titreDefaut = `Aperçu — 12 mois normalisés (${annee})`;
+// Colonnes du grand tableau : clé data-col, lecture d'un mois, format (§8.4).
+const COLS: { col: string; get: (m: BilanMois) => Cell; fmt: (v: Cell) => string | null; label: string }[] = [
+  { col: "jours", get: (m) => m.jours, fmt: fmtEnt, label: "jours" },
+  { col: "gaz-m3", get: (m) => m.gazM3, fmt: fmtEnt, label: "m³" },
+  { col: "gaz-cout", get: (m) => m.gazCout, fmt: fmtCout, label: "Coût (av.tx)" },
+  { col: "gaz-gj", get: (m) => m.gazGj, fmt: fmtEnt, label: "GN (GJ)" },
+  { col: "gaz-kwh", get: (m) => m.gazKwh, fmt: fmtEnt, label: "kWh_équiv." },
+  { col: "elec-kwh", get: (m) => m.elecKwh, fmt: fmtEnt, label: "kWh" },
+  { col: "elec-cout", get: (m) => m.elecCout, fmt: fmtCout, label: "Coût (av.tx)" },
+  { col: "elec-gj", get: (m) => m.elecGj, fmt: fmtEnt, label: "ÉLE (GJ)" },
+  { col: "tot-kwh", get: (m) => m.totKwh, fmt: fmtEnt, label: "kWh" },
+  { col: "tot-gj", get: (m) => m.totGj, fmt: fmtEnt, label: "GJ" },
+  { col: "tot-cout", get: (m) => m.totCout, fmt: fmtCoutTot, label: "Coût totaux" },
+];
 
-  const n = norm!;
-  // Totaux annuels : « incomplet » si au moins un mois est manquant (jamais de somme
-  // partielle présentée comme complète).
-  const total = (arr: (number | null)[]) => {
-    const presents = arr.filter((x): x is number => x != null);
-    return { somme: presents.reduce((s, x) => s + x, 0), complet: presents.length === 12 };
-  };
-  const gazConso = total(n.gaz.map((m) => m.consommation));
-  const gazCout = total(n.gaz.map((m) => m.cout));
-  const elecConso = total(n.elec.map((m) => m.consommation));
-  const elecCout = total(n.elec.map((m) => m.cout));
+// Total d'une colonne : somme des mois présents + indicateur « complet » (12 présents).
+function colTotal(mois: BilanMois[], get: (m: BilanMois) => Cell): { somme: number; complet: boolean } {
+  let somme = 0;
+  let n = 0;
+  for (const m of mois) {
+    const v = get(m);
+    if (v != null) {
+      somme += v;
+      n++;
+    }
+  }
+  return { somme, complet: n === 12 };
+}
 
+function SaveIndicator({ status }: { status: ReturnType<typeof useAutosave> }) {
+  if (status === "saving") return <span className="text-xs text-n500">Enregistrement…</span>;
+  if (status === "saved") return <span className="text-xs text-success">Enregistré</span>;
+  if (status === "error") return <span className="text-xs text-error">Erreur d&apos;enregistrement</span>;
+  return null;
+}
+
+function TexteBloc({ label, value, onChange, onBlur }: { label: string; value: string; onChange: (v: string) => void; onBlur: () => void }) {
   return (
-    <section className="flex flex-col gap-2" data-apercu>
-      <input
-        aria-label="Titre de l'aperçu"
-        value={titre}
-        placeholder={titreDefaut}
-        onChange={(e) => onTitre(e.target.value)}
-        className="w-full border-b border-transparent bg-transparent font-display text-base font-bold text-navy outline-none placeholder:text-navy hover:border-n200 focus:border-navy"
+    <label className="flex flex-col gap-1">
+      <span className="text-sm font-medium text-navy">{label}</span>
+      <textarea
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        onBlur={onBlur}
+        rows={3}
+        className="rounded-md border border-n200 bg-n0 px-3 py-2 text-sm text-navy outline-none focus:border-navy"
       />
-      <div className="overflow-x-auto">
-        <table className="w-full border-collapse text-xs whitespace-nowrap tabular-nums">
-          <thead>
-            <tr className="bg-n50 text-left text-navy">
-              {["Mois","Gaz (m³)","Gaz (GJ)","Gaz (kWh éq.)","Coût (av.tx)","Élec (kWh)","Élec (GJ)","Coût (av.tx)"].map((h, i) => (
-                <th key={i} className="border border-n200 px-2 py-1 font-medium">{h}</th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {MOIS.map((mois, m) => {
-              const g = n.gaz[m];
-              const e = n.elec[m];
-              return (
-                <tr key={m} data-mois={mois} className="text-navy">
-                  <td className="border border-n200 px-2 py-1 font-medium">{mois}</td>
-                  <Cell v={g.consommation} fmt={(x) => nombreFr(x, 0)} />
-                  <Cell v={g.consommation} fmt={(x) => nombreFr(m3ToGj(x, pcs), 2)} />
-                  <Cell v={g.consommation} fmt={(x) => nombreFr(gjToKwh(m3ToGj(x, pcs)), 0)} />
-                  <Cell v={g.cout} fmt={montantFr} />
-                  <Cell v={e.consommation} fmt={(x) => nombreFr(x, 0)} />
-                  <Cell v={e.consommation} fmt={(x) => nombreFr(kwhToGj(x), 2)} />
-                  <Cell v={e.cout} fmt={montantFr} />
-                </tr>
-              );
-            })}
-            <tr className="bg-n50 font-semibold text-navy" data-total>
-              <td className="border border-n200 px-2 py-1">Total</td>
-              <Total t={gazConso} fmt={(x) => nombreFr(x, 0)} />
-              <Total t={{ somme: m3ToGj(gazConso.somme, pcs), complet: gazConso.complet }} fmt={(x) => nombreFr(x, 0)} />
-              <Total t={{ somme: gjToKwh(m3ToGj(gazConso.somme, pcs)), complet: gazConso.complet }} fmt={(x) => nombreFr(x, 0)} />
-              <Total t={gazCout} fmt={montantFr} />
-              <Total t={elecConso} fmt={(x) => nombreFr(x, 0)} />
-              <Total t={{ somme: kwhToGj(elecConso.somme), complet: elecConso.complet }} fmt={(x) => nombreFr(x, 0)} />
-              <Total t={elecCout} fmt={montantFr} />
-            </tr>
-          </tbody>
-        </table>
+    </label>
+  );
+}
+
+function TitreField({ label, value, placeholder, onChange, onBlur }: { label: string; value: string; placeholder: string; onChange: (v: string) => void; onBlur: () => void }) {
+  return (
+    <label className="flex flex-col gap-1">
+      <span className="text-[11px] font-medium text-n500">{label}</span>
+      <div className="flex items-center gap-2">
+        <input
+          value={value}
+          placeholder={placeholder}
+          onChange={(e) => onChange(e.target.value)}
+          onBlur={onBlur}
+          className="h-10 w-full rounded-md border border-n200 bg-n0 px-3 text-sm text-navy outline-none focus:border-navy placeholder:text-n400"
+        />
+        {value.trim() && (
+          <button type="button" onClick={() => { onChange(""); onBlur(); }} className="whitespace-nowrap text-xs text-info underline">
+            Titre par défaut
+          </button>
+        )}
       </div>
+    </label>
+  );
+}
+
+function Section4Bloc({
+  annee,
+  bilan,
+  brouillons,
+  titre,
+  onTitre,
+  s4,
+  onS4,
+  onBlur,
+  status,
+  error,
+}: {
+  annee: number | null;
+  bilan: Bilan | null;
+  brouillons: number;
+  titre: string;
+  onTitre: (v: string) => void;
+  s4: Section4Texts;
+  onS4: (p: Partial<Section4Texts>) => void;
+  onBlur: () => void;
+  status: ReturnType<typeof useAutosave>;
+  error: string | null;
+}) {
+  return (
+    <section className="flex flex-col gap-4 rounded-md border border-n200 p-4" data-apercu>
+      <div className="flex items-center justify-between">
+        <h2 className="font-display text-lg font-bold text-navy">Section 4 — Référence énergétique (rapport Word)</h2>
+        <SaveIndicator status={status} />
+      </div>
+
+      {error && (
+        <p className="rounded-md bg-error-tint px-3 py-2 text-sm text-error" role="alert" data-s4-error>
+          Échec de l&apos;enregistrement : {error}
+        </p>
+      )}
+
+      <TexteBloc label="Introduction (4)" value={s4.intro} onChange={(v) => onS4({ intro: v })} onBlur={onBlur} />
+
+      <div className="flex flex-col gap-2 border-l-2 border-n100 pl-3">
+        <TexteBloc label="4.1 Consommation gaz naturel" value={s4.s41} onChange={(v) => onS4({ s41: v })} onBlur={onBlur} />
+        <TitreField label="Titre du tableau gaz" value={s4.titreGaz} placeholder={TITRE_TABLEAU_GAZ_DEFAUT} onChange={(v) => onS4({ titreGaz: v })} onBlur={onBlur} />
+      </div>
+
+      <div className="flex flex-col gap-2 border-l-2 border-n100 pl-3">
+        <TexteBloc label="4.2 Consommation électricité" value={s4.s42} onChange={(v) => onS4({ s42: v })} onBlur={onBlur} />
+        <TitreField label="Titre du tableau électricité" value={s4.titreElec} placeholder={TITRE_TABLEAU_ELEC_DEFAUT} onChange={(v) => onS4({ titreElec: v })} onBlur={onBlur} />
+      </div>
+
+      <div className="flex flex-col gap-2 border-l-2 border-n100 pl-3">
+        <TexteBloc label="4.3 Bilan énergétique" value={s4.s43} onChange={(v) => onS4({ s43: v })} onBlur={onBlur} />
+      </div>
+
+      {annee == null || bilan == null ? (
+        <p className="text-sm text-n500">Choisissez une année de référence pour voir le tableau normalisé.</p>
+      ) : (
+        <div className="flex flex-col gap-2">
+          <input
+            aria-label="Titre du tableau bilan"
+            value={titre}
+            placeholder={titreTableauBilanDefaut(annee)}
+            onChange={(e) => onTitre(e.target.value)}
+            className="w-full border-b border-transparent bg-transparent font-display text-base font-bold text-navy outline-none placeholder:text-n400 hover:border-n200 focus:border-navy"
+          />
+          {brouillons > 0 && (
+            <p className="text-xs text-warning">
+              Aperçu avec les brouillons — le Word n&apos;utilise que les factures confirmées ({brouillons} brouillon{brouillons > 1 ? "s" : ""}).
+            </p>
+          )}
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse text-xs whitespace-nowrap tabular-nums">
+              <thead>
+                <tr className="bg-n50 text-navy">
+                  <th className="border border-n200 px-2 py-1 font-medium">Année {annee}</th>
+                  <th className="border border-n200 px-2 py-1 font-medium" colSpan={1}>jours</th>
+                  <th className="border border-n200 px-2 py-1 text-center font-medium" colSpan={4}>Gaz naturel</th>
+                  <th className="border border-n200 px-2 py-1 text-center font-medium" colSpan={3}>Électricité</th>
+                  <th className="border border-n200 px-2 py-1 text-center font-medium" colSpan={3}>Total</th>
+                </tr>
+                <tr className="bg-n50 text-navy">
+                  <th className="border border-n200 px-2 py-1 font-medium">Mois</th>
+                  {COLS.map((c) => (
+                    <th key={c.col} className="border border-n200 px-2 py-1 font-medium">{c.label}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {bilan.mois.map((m, i) => (
+                  <tr key={i} data-mois={MOIS[i]} className="text-navy">
+                    <td className="border border-n200 px-2 py-1 font-medium">{MOIS_LONG[i]}</td>
+                    {COLS.map((c) => (
+                      <S4Cell key={c.col} col={c.col} value={c.fmt(c.get(m))} />
+                    ))}
+                  </tr>
+                ))}
+                <tr className="bg-n50 font-semibold text-navy" data-total>
+                  <td className="border border-n200 px-2 py-1">Total</td>
+                  {COLS.map((c) => {
+                    const t = colTotal(bilan.mois, c.get);
+                    return (
+                      <td key={c.col} data-col={c.col} className="border border-n200 px-2 py-1">
+                        {c.fmt(t.somme)}
+                        {!t.complet && <span className="ml-1 text-[10px] text-warning">(incomplet)</span>}
+                      </td>
+                    );
+                  })}
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
     </section>
   );
 }
 
-function Cell({ v, fmt }: { v: number | null; fmt: (x: number) => string }) {
-  if (v == null)
-    return <td className="border border-n200 bg-amber-tint px-2 py-1 text-warning">manquant</td>;
-  return <td className="border border-n200 px-2 py-1">{fmt(v)}</td>;
-}
-
-function Total({ t, fmt }: { t: { somme: number; complet: boolean }; fmt: (x: number) => string }) {
-  return (
-    <td className="border border-n200 px-2 py-1">
-      {fmt(t.somme)}
-      {!t.complet && <span className="ml-1 text-[10px] text-warning">(incomplet)</span>}
-    </td>
-  );
+function S4Cell({ col, value }: { col: string; value: string | null }) {
+  if (value == null)
+    return <td data-col={col} className="border border-n200 bg-amber-tint px-2 py-1 text-warning">manquant</td>;
+  return <td data-col={col} className="border border-n200 px-2 py-1">{value}</td>;
 }

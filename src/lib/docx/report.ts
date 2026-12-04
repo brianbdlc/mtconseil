@@ -436,8 +436,8 @@ function descriptionBlocks(building: ReportBuilding): (Paragraph | Table)[] {
 // --- Sections rédigées (Phase 5) -------------------------------------------
 
 // Emplacement d'export : zone d'ancrage + ordre. Zones mappées sur les placeholders
-// existants du gabarit (apres_description / apres_fiches). `bilan` : stocké mais pas
-// exporté (attend la section 4 / Phase 8).
+// existants du gabarit (apres_description / apres_fiches). La zone `bilan` (Analyse du
+// bilan) n'est pas ancrée ici : la route la passe à section4Blocks comme texte 4.3 de repli.
 export type ReportSection = { zone: string; ordre: number; texte: string };
 
 // Markdown léger (sortie IA) → blocs Word. « # » → Titre2 (3.x numéroté, R8),
@@ -485,6 +485,9 @@ export async function buildReport(
   cards: ReportCard[],
   building: ReportBuilding | null = null,
   sections: ReportSection[] = [],
+  // Blocs de la section 4 « Référence énergétique » (textes + tableaux), construits par
+  // src/lib/docx/section4.ts. Toujours patché, même vide (le placeholder doit disparaître).
+  section4: (Paragraph | Table)[] = [],
 ): Promise<Buffer> {
   const data = fs.readFileSync(TEMPLATE_PATH);
   const txt = (v: string | null) => ({
@@ -511,6 +514,9 @@ export async function buildReport(
         type: PatchType.DOCUMENT,
         children: [...ficheBlocks(cards), ...zoneBlocks(sections, "apres_fiches")],
       },
+      section4: section4.length
+        ? { type: PatchType.DOCUMENT, children: section4 }
+        : txt(""),
     },
   });
   return out;

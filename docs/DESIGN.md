@@ -50,3 +50,4 @@
 | Date | Décision | Rationale |
 |------|----------|-----------|
 | 2026-11-11 | Création initiale | /design — outil interne data-dense d'audit énergétique ; memorable « sérieux, solide et carré » ; marque amber #F8B436 / navy #142439 / accents B&N ; amber unifié action+attention, langage d'états navy/vert/rouge ; Cabinet Grotesk + Geist + Geist Mono ; mockup preview = fiche d'équipement. |
+| 2026-12-03 | Tableaux section 4 (Word) | Les 3 tableaux (gaz/élec/bilan) reproduisent le modèle MT Conseil (tableaux collés en images EMF → en-têtes relevés, largeurs approximées) : Fira Sans 8 pt (T1/T2) / 6,5 pt (T3), filets dorés `#F5C342` entre les mois, verticales noires après « jours » et entre blocs, autres verticales gris `#E0E0E0`. Cellule « manquant » sur fond amber-tint (langage d'états). Largeurs dxa à confirmer visuellement avec Brian. |

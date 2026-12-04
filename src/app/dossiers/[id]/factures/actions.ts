@@ -229,6 +229,43 @@ export async function saveEnergySettings(
   revalidatePath(`/dossiers/${projectId}/factures`);
 }
 
+// Section 4 : textes rédigés + titres de tableaux (gaz/élec). Upsert PARTIEL : n'écrit que
+// ces colonnes → ne touche ni PCS ni année ni titre_apercu (PostgREST ne met à jour que les
+// colonnes fournies on conflict). Champ vide → null (le défaut s'affiche/s'exporte alors).
+export type Section4Texts = {
+  intro: string;
+  s41: string;
+  s42: string;
+  s43: string;
+  titreGaz: string;
+  titreElec: string;
+};
+// Renvoie le message d'erreur Supabase (au lieu de throw opaque) pour l'afficher EN CLAIR
+// à l'écran (ex. colonne manquante tant que la migration n'est pas appliquée).
+export async function saveSection4Texts(
+  projectId: string,
+  v: Section4Texts,
+): Promise<{ error: string | null }> {
+  const supabase = await client();
+  const nz = (s: string) => (s.trim() ? s : null);
+  const { error } = await supabase.from("energy_settings").upsert(
+    {
+      project_id: projectId,
+      texte_s4_intro: nz(v.intro),
+      texte_s41_gaz: nz(v.s41),
+      texte_s42_elec: nz(v.s42),
+      texte_s43_bilan: nz(v.s43),
+      titre_tableau_gaz: nz(v.titreGaz),
+      titre_tableau_elec: nz(v.titreElec),
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: "project_id" },
+  );
+  if (error) return { error: `${error.message}${error.code ? ` (${error.code})` : ""}` };
+  revalidatePath(`/dossiers/${projectId}/factures`);
+  return { error: null };
+}
+
 // PCS seul (depuis le bloc gaz d'une facture). Upsert ciblé : n'écrit que la colonne PCS
 // → ne touche pas annee_reference d'une ligne existante (PostgREST met à jour les seules
 // colonnes fournies on conflict).

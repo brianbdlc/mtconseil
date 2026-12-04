@@ -54,13 +54,17 @@ async function fillRow(
   if (f.ttc != null) await row.getByLabel("Montant taxes incluses").fill(f.ttc);
 }
 
-// Aperçu : colonnes 0 Mois,1 gaz m³,2 gaz GJ,3 gaz kWh éq.,4 gaz coût,5 élec kWh,6 élec GJ,7 élec coût.
-const C = { gazM3: 1, gazGJ: 2, gazKwh: 3, gazCout: 4, elecKwh: 5, elecGJ: 6, elecCout: 7 };
-function moisCell(page: Page, mois: string, col: number): Locator {
-  return page.locator(`[data-apercu] [data-mois="${mois}"] td`).nth(col);
+// Grand tableau (section 4, = tableau 3) : cellules repérées par data-col (12 colonnes).
+const C = {
+  gazM3: "gaz-m3", gazCout: "gaz-cout", gazGJ: "gaz-gj", gazKwh: "gaz-kwh",
+  elecKwh: "elec-kwh", elecCout: "elec-cout", elecGJ: "elec-gj",
+  totKwh: "tot-kwh", totGj: "tot-gj", totCout: "tot-cout",
+};
+function moisCell(page: Page, mois: string, col: string): Locator {
+  return page.locator(`[data-apercu] [data-mois="${mois}"] [data-col="${col}"]`);
 }
-function totalCell(page: Page, col: number): Locator {
-  return page.locator("[data-total] td").nth(col);
+function totalCell(page: Page, col: string): Locator {
+  return page.locator(`[data-total] [data-col="${col}"]`);
 }
 async function cellText(loc: Locator) {
   return norm(await loc.textContent());
@@ -83,7 +87,7 @@ test("A1 — facture gaz pleine année : av.tx proposé « calculé », 366 jour
   expect(await cellText(moisCell(page, "Jan", C.gazM3))).toBe("31 000");
   expect(await cellText(moisCell(page, "Fév", C.gazM3))).toBe("29 000");
   expect(await cellText(totalCell(page, C.gazM3))).toBe("366 000");
-  await expect(page.locator('[data-apercu] [data-mois] td:nth-child(2)').getByText("manquant")).toHaveCount(0);
+  await expect(page.locator('[data-apercu] [data-mois] [data-col="gaz-m3"]').getByText("manquant")).toHaveCount(0);
 });
 
 test("A2 — électricité, deux périodes : janvier 45 000 kWh, total 380 000 kWh = 1 368 GJ", async ({ page }) => {
@@ -238,9 +242,33 @@ test("C6 — début de l'année non couvert : janvier manquant + avertissement",
 test("C7 — aucune facture : écran propre, tous les mois manquant, aucune erreur", async ({ page }) => {
   await gotoFactures(page, 2024);
   await expect(page.getByText("Aucune facture.", { exact: false })).toBeVisible();
-  await expect(page.locator('[data-apercu] [data-mois="Jan"] td').nth(C.gazM3)).toHaveText("manquant");
-  // 12 mois × 7 colonnes de valeurs (gaz m³/GJ/kWh/coût + élec kWh/GJ/coût), toutes manquant.
-  await expect(page.locator('[data-apercu] td', { hasText: "manquant" })).toHaveCount(12 * 7);
+  await expect(moisCell(page, "Jan", C.gazM3)).toHaveText("manquant");
+  // 12 mois × 10 colonnes de valeurs manquant (jours, toujours calculé, n'est jamais manquant).
+  await expect(page.locator('[data-apercu] [data-mois] [data-col]', { hasText: "manquant" })).toHaveCount(12 * 10);
+});
+
+// --- D. Section 4 : textes/titres rédigés à la main (autosave + blur + rechargement) -------
+test("D1 — texte et titre de la section 4 : saisie, sauvegarde au blur, persistance au rechargement", async ({ page }) => {
+  await gotoFactures(page, 2024);
+
+  const texte = page.getByLabel("4.1 Consommation gaz naturel");
+  await texte.fill("Un compteur principal alimente le bâtiment.");
+  const titre = page.getByLabel("Titre du tableau gaz");
+  await titre.fill("Mon titre gaz");
+  await titre.blur(); // sauvegarde immédiate au blur
+  await expect(page.getByText("Enregistré")).toBeVisible();
+
+  await page.reload();
+  await expect(page.getByLabel("4.1 Consommation gaz naturel")).toHaveValue("Un compteur principal alimente le bâtiment.");
+  await expect(page.getByLabel("Titre du tableau gaz")).toHaveValue("Mon titre gaz");
+
+  // « Titre par défaut » vide le champ → le défaut s'affiche en placeholder.
+  await page.getByRole("button", { name: "Titre par défaut" }).first().click();
+  await expect(page.getByLabel("Titre du tableau gaz")).toHaveValue("");
+  await expect(page.getByLabel("Titre du tableau gaz")).toHaveAttribute(
+    "placeholder",
+    /Consommation normalisée de gaz naturel/,
+  );
 });
 
 test("C8 — sans fichier : la ligne se saisit et se confirme à la main", async ({ page }) => {

@@ -141,7 +141,13 @@ export type Database = {
           id: string
           pouvoir_calorifique_mj_m3: number
           project_id: string
+          texte_s4_intro: string | null
+          texte_s41_gaz: string | null
+          texte_s42_elec: string | null
+          texte_s43_bilan: string | null
           titre_apercu: string | null
+          titre_tableau_elec: string | null
+          titre_tableau_gaz: string | null
           updated_at: string
         }
         Insert: {
@@ -149,7 +155,13 @@ export type Database = {
           id?: string
           pouvoir_calorifique_mj_m3?: number
           project_id: string
+          texte_s4_intro?: string | null
+          texte_s41_gaz?: string | null
+          texte_s42_elec?: string | null
+          texte_s43_bilan?: string | null
           titre_apercu?: string | null
+          titre_tableau_elec?: string | null
+          titre_tableau_gaz?: string | null
           updated_at?: string
         }
         Update: {
@@ -157,7 +169,13 @@ export type Database = {
           id?: string
           pouvoir_calorifique_mj_m3?: number
           project_id?: string
+          texte_s4_intro?: string | null
+          texte_s41_gaz?: string | null
+          texte_s42_elec?: string | null
+          texte_s43_bilan?: string | null
           titre_apercu?: string | null
+          titre_tableau_elec?: string | null
+          titre_tableau_gaz?: string | null
           updated_at?: string
         }
         Relationships: [

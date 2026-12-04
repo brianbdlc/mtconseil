@@ -4,6 +4,8 @@ import { buildingPhotos } from "@/lib/building";
 import { buildReport, TEMPLATE_PATH } from "@/lib/docx/report";
 import { chargerDonnees } from "@/lib/report/sourceSnapshot";
 import { sourceHash, estPerime } from "@/lib/ai/sourceData";
+import { section4Blocks } from "@/lib/docx/section4";
+import { chargerBilan } from "@/lib/report/bilanDossier";
 
 export async function GET(
   _req: Request,
@@ -110,7 +112,37 @@ export async function GET(
       return { zone: "apres_fiches", ordre: 1000 + autreN++, texte: `# ${titre}\n\n${r.texte}` };
     });
 
-  const buffer = await buildReport(project, reportCards, building, sections);
+  // --- Section 4 « Référence énergétique » ---------------------------------
+  // construireBilan (via chargerBilan) est la seule source du dérivé (R6) ; section4Blocks la
+  // lit. Textes/titres du dossier à part. Texte 4.3 de repli = section confirmée « bilan ».
+  const { data: es } = await supabase
+    .from("energy_settings")
+    .select(
+      "titre_apercu, texte_s4_intro, texte_s41_gaz, texte_s42_elec, texte_s43_bilan, titre_tableau_gaz, titre_tableau_elec",
+    )
+    .eq("project_id", id)
+    .maybeSingle();
+
+  const { bilan, annee } = await chargerBilan(supabase, id);
+
+  const bilanSection = (sectionRows ?? []).find(
+    (r) => (r.section_types as unknown as { zone?: string } | null)?.zone === "bilan" && r.texte.trim(),
+  )?.texte;
+
+  const section4 = section4Blocks({
+    bilan,
+    annee,
+    textes: {
+      intro: es?.texte_s4_intro ?? "",
+      s41: es?.texte_s41_gaz ?? "",
+      s42: es?.texte_s42_elec ?? "",
+      s43: es?.texte_s43_bilan ?? "",
+    },
+    titres: { gaz: es?.titre_tableau_gaz ?? "", elec: es?.titre_tableau_elec ?? "", bilan: es?.titre_apercu ?? "" },
+    bilanSection,
+  });
+
+  const buffer = await buildReport(project, reportCards, building, sections, section4);
   const nom = `${project.numero_projet?.trim() || "rapport"}.docx`;
 
   return new Response(new Uint8Array(buffer), {

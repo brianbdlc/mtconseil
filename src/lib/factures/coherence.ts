@@ -7,6 +7,7 @@ import type { FactureNorm } from "./normalize";
 const DAY = 86_400_000;
 const dayNum = (ms: number) => Math.floor(ms / DAY);
 const SRC: Record<string, string> = { gaz: "gaz", elec: "électricité" };
+const jour = (d: Date) => d.toISOString().slice(0, 10);
 
 /** Messages d'avertissement en français, ordre stable. Vide = rien à signaler. */
 export function avertissements(factures: FactureNorm[], annee: number): string[] {
@@ -24,17 +25,26 @@ export function avertissements(factures: FactureNorm[], annee: number): string[]
     const fs = valides.filter((f) => f.source === source);
     if (!fs.length) continue; // aucune facture pour cette source → pas d'avertissement
 
-    // Chevauchement, par compteur (deux périodes qui se recouvrent).
+    // Compteur renseigné pour certaines factures et vide pour d'autres → mélange ambigu.
+    const avecCompteur = fs.some((f) => f.compteur.trim() !== "");
+    const sansCompteur = fs.some((f) => f.compteur.trim() === "");
+    if (avecCompteur && sansCompteur)
+      out.push(`Numéro de compteur présent sur certaines factures (${SRC[source]}) et absent sur d'autres.`);
+
+    // Chevauchement, par compteur (deux périodes qui se recouvrent) : nomme le compteur et les dates.
     const parCompteur = new Map<string, FactureNorm[]>();
     for (const f of fs) {
       const k = f.compteur || "";
       (parCompteur.get(k) ?? parCompteur.set(k, []).get(k)!).push(f);
     }
-    for (const liste of parCompteur.values()) {
+    for (const [k, liste] of parCompteur) {
       const tri = [...liste].sort((a, b) => a.debut.getTime() - b.debut.getTime());
       for (let i = 1; i < tri.length; i++) {
         if (dayNum(tri[i].debut.getTime()) <= dayNum(tri[i - 1].fin.getTime())) {
-          out.push(`Chevauchement de périodes (${SRC[source]}) : deux factures se recouvrent.`);
+          const nom = k ? `compteur « ${k} »` : "sans compteur";
+          out.push(
+            `Chevauchement de périodes (${SRC[source]}, ${nom}) : ${jour(tri[i].debut)} → ${jour(tri[i].fin)} recouvre ${jour(tri[i - 1].debut)} → ${jour(tri[i - 1].fin)}.`,
+          );
           break;
         }
       }
