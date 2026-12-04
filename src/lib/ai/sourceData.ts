@@ -8,7 +8,10 @@ import { parseBuildingRow } from "@/lib/building";
 import { idLabels } from "@/lib/equipmentId";
 import { nombreFr, montantFr } from "@/lib/format";
 import { m3ToGj, gjToKwh, kwhToGj } from "@/lib/units";
+import { BASE_DJ } from "@/lib/energyParams";
 import type { Normalisation } from "@/lib/factures/normalize";
+import type { Bilan, Cell } from "@/lib/factures/bilan";
+import type { DegresJours } from "@/lib/docx/section4Figures";
 
 export function batimentTexte(row: unknown): string {
   const bf = parseBuildingRow(row);
@@ -98,17 +101,61 @@ export function facturesTexte(norm: Normalisation, pcsMjM3: number): string {
   return L.join("\n");
 }
 
+/**
+ * Valeurs ANNUELLES dérivées (construireBilan) sérialisées pour le prompt ET l'empreinte de
+ * péremption (Q6/Q7). Aucun recalcul ici : on lit `bilan.derive` (disponibilité PAR VALEUR
+ * selon ses propres entrées → une valeur null = entrée manquante, ligne omise). Les degrés-jours
+ * et les facteurs GES n'y figurent QUE si le bloc est confirmé (déjà filtré en amont : `dj` est
+ * null sinon, et les GES de `derive` sont null sans facteurs confirmés). Mêmes arrondis que les
+ * tableaux section 4.
+ */
+export function bilanDeriveTexte(bilan: Bilan, dj: DegresJours): string {
+  const d = bilan.derive;
+  const L: string[] = ["# Bilan énergétique — valeurs annuelles dérivées"];
+  const ligne = (label: string, v: Cell, suffixe: string, dec = 0) => {
+    if (v != null) L.push(`${label} : ${nombreFr(v, dec)}${suffixe}`);
+  };
+  ligne("Coût moyen gaz", d.coutMoyenGaz, " $/m³", 3);
+  ligne("Coût moyen électricité", d.coutMoyenElec, " $/kWh", 3);
+  ligne("Coût par GJ gaz", d.coutGjGaz, " $/GJ", 2);
+  ligne("Coût par GJ électricité", d.coutGjElec, " $/GJ", 2);
+  ligne("Rapport coût/GJ gaz÷électricité", d.rapportCoutGjGazElec, "", 3);
+  ligne("Part d'énergie gaz", d.pctEnergieGaz, " %");
+  ligne("Part d'énergie électricité", d.pctEnergieElec, " %");
+  ligne("Part des coûts gaz", d.pctCoutGaz, " %");
+  ligne("Part des coûts électricité", d.pctCoutElec, " %");
+  ligne("GES gaz", d.gesGazT, " t CO₂ éq.", 1);
+  ligne("GES électricité", d.gesElecT, " t CO₂ éq.", 1);
+  ligne("GES total", d.gesTotalT, " t CO₂ éq.", 1);
+  ligne("Part de GES gaz", d.pctGesGaz, " %", 1);
+  ligne("Part de GES électricité", d.pctGesElec, " %", 1);
+  ligne("Intensité énergie", d.energieKwhParPi2, " kWh/pi²", 1);
+  ligne("Intensité énergie", d.energieGjParM2, " GJ/m²", 1);
+  ligne("Intensité coût", d.coutParPi2, " $/pi²", 1);
+  ligne("Intensité coût", d.coutParM2, " $/m²", 1);
+  ligne("Intensité GES", d.gesKgParPi2, " kg CO₂ éq./pi²", 1);
+  ligne("Intensité GES", d.gesKgParM2, " kg CO₂ éq./m²", 1);
+  if (dj) {
+    L.push(`Degrés-jours ${dj.annee} (base ${BASE_DJ} °C)`);
+    L.push(`- Chauffage : ${dj.chauffage.map((v) => (v == null ? "manquant" : nombreFr(v))).join(", ")}`);
+    L.push(`- Climatisation : ${dj.climatisation.map((v) => (v == null ? "manquant" : nombreFr(v))).join(", ")}`);
+  }
+  return L.length > 1 ? L.join("\n") : "";
+}
+
 /** Texte des données confirmées d'un dossier : bâtiment (si confirmé) + fiches confirmées. */
 export function sourceData(opts: {
   building: unknown | null;
   cards: CardRow[];
   facturesTexte?: string;
+  bilanDeriveTexte?: string;
 }): string {
   const parts: string[] = [];
   if (opts.building) parts.push(batimentTexte(opts.building));
   const fiches = fichesTexte(opts.cards);
   if (fiches) parts.push(fiches);
   if (opts.facturesTexte) parts.push(opts.facturesTexte);
+  if (opts.bilanDeriveTexte) parts.push(opts.bilanDeriveTexte);
   return parts.join("\n\n") || "(aucune donnée confirmée)";
 }
 
