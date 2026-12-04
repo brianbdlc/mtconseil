@@ -52,13 +52,19 @@ test.describe("Factures réelles Énergir (local seulement)", () => {
     projectId = await seedProject(a, `reel-${Date.now()}`);
     await setEnergySettings(a, projectId, { annee: fx.annee, pcs: fx.pcs });
     await seedAll(projectId, fx.factures);
-    await page.goto(`/dossiers/${projectId}/factures`);
+    await page.goto(`/dossiers/${projectId}/factures?onglet=gaz`);
 
-    // Colonne « jours » = jours de la facture.
+    // Colonne « jours » = jours de la facture (onglet gaz).
     const rows = page.locator("[data-facture-row]");
     await expect(rows).toHaveCount(fx.factures.length);
     for (let i = 0; i < fx.factures.length; i++)
       expect(await num(rows.nth(i).locator("[data-jours]"))).toBe(fx.factures[i].jours);
+
+    // Avertissement (onglet gaz) : année non couverte jusqu'au 31 décembre.
+    await expect(page.getByText(/31 décembre/)).toBeVisible();
+
+    // Grand tableau dans l'onglet « Bilan et textes ».
+    await page.getByRole("tab", { name: "Bilan et textes" }).click();
 
     // Mois normalisés : m³ ±1, coût ±1 $. Nov/Déc manquant.
     for (const [mois, att] of Object.entries(fx.attendu)) {
@@ -71,9 +77,6 @@ test.describe("Factures réelles Énergir (local seulement)", () => {
       expect(Math.abs((await num(moisCell(page, mois, C.gazCout))) - att.cout), `coût ${mois}`).toBeLessThanOrEqual(1);
     }
 
-    // Avertissement : année non couverte jusqu'au 31 décembre.
-    await expect(page.getByText(/31 décembre/)).toBeVisible();
-
     // Janvier : GJ ≈ attendu (±1), kWh éq. = GJ × 277,7778 (tolérance 0,1 %).
     expect(Math.abs((await num(moisCell(page, "Jan", C.gazGJ))) - fx.attendu.janGJ)).toBeLessThanOrEqual(1);
     const kwh = await num(moisCell(page, "Jan", C.gazKwh));
@@ -85,11 +88,12 @@ test.describe("Factures réelles Énergir (local seulement)", () => {
     projectId = await seedProject(a, `reel-c1-${Date.now()}`);
     await setEnergySettings(a, projectId, { annee: fx.annee, pcs: fx.pcs });
     await seedAll(projectId, fx.factures.filter((_, i) => i !== 5)); // ligne 6 retirée
-    await page.goto(`/dossiers/${projectId}/factures`);
+    await page.goto(`/dossiers/${projectId}/factures?onglet=gaz`);
 
+    await expect(page.getByText(/Trou de couverture/)).toBeVisible();
+    await page.getByRole("tab", { name: "Bilan et textes" }).click();
     await expect(moisCell(page, "Mar", C.gazM3)).toHaveText("manquant");
     await expect(moisCell(page, "Avr", C.gazM3)).toHaveText("manquant");
-    await expect(page.getByText(/Trou de couverture/)).toBeVisible();
     // Aucune estimation : un mois couvert garde sa valeur.
     expect(await num(moisCell(page, "Jan", C.gazM3))).toBeGreaterThan(0);
   });
@@ -99,9 +103,10 @@ test.describe("Factures réelles Énergir (local seulement)", () => {
     projectId = await seedProject(a, `reel-c6-${Date.now()}`);
     await setEnergySettings(a, projectId, { annee: fx.annee, pcs: fx.pcs });
     await seedAll(projectId, fx.factures.filter((_, i) => i !== 2)); // ligne 3 retirée
-    await page.goto(`/dossiers/${projectId}/factures`);
+    await page.goto(`/dossiers/${projectId}/factures?onglet=gaz`);
 
-    await expect(moisCell(page, "Jan", C.gazM3)).toHaveText("manquant");
     await expect(page.getByText(/1er janvier/)).toBeVisible();
+    await page.getByRole("tab", { name: "Bilan et textes" }).click();
+    await expect(moisCell(page, "Jan", C.gazM3)).toHaveText("manquant");
   });
 });
