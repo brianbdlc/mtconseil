@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import { parseNombreFr, nombreFr, montantFr } from "@/lib/format";
 import {
   TAUX_TAXE,
@@ -31,6 +31,8 @@ import {
 
 const MOIS = ["Jan","Fév","Mar","Avr","Mai","Juin","Juil","Août","Sep","Oct","Nov","Déc"];
 const DAY = 86_400_000;
+
+type Onglet = "gaz" | "elec" | "bilan";
 
 type EditRow = {
   id: string;
@@ -87,6 +89,7 @@ function joursPeriode(r: EditRow): number | null {
 function lendemain(iso: string): string {
   return new Date(new Date(`${iso}T00:00:00Z`).getTime() + DAY).toISOString().slice(0, 10);
 }
+const rowHasData = (r: EditRow) => !!(r.debut || r.fin || r.conso || r.ttc || r.puissance);
 
 export default function FacturesClient({
   projectId,
@@ -109,6 +112,21 @@ export default function FacturesClient({
   const [titre, setTitre] = useState(initialTitre);
   const [s4, setS4] = useState<Section4Texts>(initialS4);
   const [adding, setAdding] = useState(false);
+
+  // Onglet actif dans l'URL (?onglet=gaz|elec|bilan) : survit au rechargement, pas de route.
+  // On met à jour l'URL via history.replaceState → l'état du composant est conservé (pas de
+  // navigation serveur), donc aucune saisie perdue en changeant d'onglet.
+  const searchParams = useSearchParams();
+  const [onglet, setOnglet] = useState<Onglet>(() => {
+    const o = searchParams.get("onglet");
+    return o === "elec" || o === "bilan" ? o : "gaz";
+  });
+  function changeOnglet(o: Onglet) {
+    setOnglet(o);
+    const u = new URL(window.location.href);
+    u.searchParams.set("onglet", o);
+    window.history.replaceState(null, "", u);
+  }
 
   const anneeNum = /^\d{4}$/.test(annee) ? +annee : null;
   const pcsNum = parseFloat(pcs.replace(",", ".")) || PCS_DEFAUT_MJ_M3;
@@ -164,22 +182,52 @@ export default function FacturesClient({
     return n;
   }
 
-  async function ajouter() {
+  // Focus d'une case après création d'une ligne (navigation Tab en bas de grille).
+  // La cible est dans un ref (pas d'état) : l'effet se déclenche au changement de `rows`,
+  // focalise la nouvelle ligne une fois rendue, puis vide le ref.
+  const debutRefs = useRef<Map<string, HTMLInputElement | null>>(new Map());
+  const pendingFocus = useRef<string | null>(null);
+  useEffect(() => {
+    if (!pendingFocus.current) return;
+    debutRefs.current.get(pendingFocus.current)?.focus();
+    pendingFocus.current = null;
+  }, [rows]);
+
+  // Crée une ligne (même source/compteur, début = lendemain de la dernière fin) et renvoie son id.
+  async function ajouterLigne(source: "gaz" | "elec", compteur: string, dateDebut: string | null) {
     setAdding(true);
     try {
-      const prev = rows[rows.length - 1];
-      const prefill = prev
-        ? {
-            source: prev.source,
-            numero_compteur: prev.compteur || null,
-            date_debut: prev.fin ? lendemain(prev.fin) : null,
-          }
-        : undefined;
-      const row = await createFacture(projectId, prefill);
+      const row = await createFacture(projectId, {
+        source,
+        numero_compteur: compteur || null,
+        date_debut: dateDebut,
+      });
       setRows((rs) => [...rs, fromDb(row)]);
+      return row.id;
     } finally {
       setAdding(false);
     }
+  }
+  async function ajouterCompteur(source: "gaz" | "elec") {
+    const num = window.prompt("Numéro du nouveau compteur :");
+    if (num == null) return;
+    await ajouterLigne(source, num.trim(), null);
+  }
+
+  // Renomme le compteur d'un groupe (toutes ses factures). Confirmées → avertir : elles
+  // repasseront en brouillon (l'autosave par ligne force « brouillon » au prochain update).
+  function renommerCompteur(source: "gaz" | "elec", ancien: string, nouveau: string) {
+    if (nouveau === ancien) return;
+    const grp = rows.filter((r) => r.source === source && r.compteur === ancien);
+    if (grp.length === 0) return;
+    if (
+      grp.some((r) => r.statut === "confirme") &&
+      !window.confirm("Changer le numéro de compteur rouvrira ses factures confirmées. Continuer ?")
+    )
+      return;
+    setRows((rs) =>
+      rs.map((r) => (r.source === source && r.compteur === ancien ? appliquer(r, { compteur: nouveau }) : r)),
+    );
   }
 
   async function confirmer(r: EditRow) {
@@ -198,8 +246,7 @@ export default function FacturesClient({
     await deleteFacture(r.id, projectId);
   }
 
-  // Autosave des textes/titres de la section 4 (débouncé + blur). L'action renvoie le message
-  // d'erreur Supabase → on l'affiche EN CLAIR (et on relance pour que le hook passe « erreur »).
+  // Autosave des textes/titres de la section 4 (débouncé + blur).
   const [s4Error, setS4Error] = useState<string | null>(null);
   const saveS4 = async (v: Section4Texts) => {
     const { error } = await saveSection4Texts(projectId, v);
@@ -210,30 +257,39 @@ export default function FacturesClient({
   const flushS4 = () => void saveS4(s4).catch(() => {});
 
   // --- Aperçu normalisé + bilan (client, instantané) ------------------------
-  // L'aperçu inclut les BROUILLONS (toutes les factures) pour montrer l'ensemble ; le Word
-  // n'utilisera que les confirmées (note affichée). Une seule source du dérivé : construireBilan.
   const brouillons = rows.filter((r) => r.statut !== "confirme").length;
-  const { bilan, averts } = useMemo(() => {
-    if (anneeNum == null) return { bilan: null as Bilan | null, averts: [] as string[] };
-    const input: FactureNorm[] = rows
-      .filter((r) => r.debut && r.fin)
-      .map((r) => ({
-        source: r.source,
-        compteur: r.compteur,
-        debut: new Date(`${r.debut}T00:00:00Z`),
-        fin: new Date(`${r.fin}T00:00:00Z`),
-        consommation: parseNombreFr(r.conso),
-        coutAvtx: parseNombreFr(r.avtx),
-      }));
+  const facturesNorm: FactureNorm[] = useMemo(
+    () =>
+      rows
+        .filter((r) => r.debut && r.fin)
+        .map((r) => ({
+          source: r.source,
+          compteur: r.compteur,
+          debut: new Date(`${r.debut}T00:00:00Z`),
+          fin: new Date(`${r.fin}T00:00:00Z`),
+          consommation: parseNombreFr(r.conso),
+          coutAvtx: parseNombreFr(r.avtx),
+        })),
+    [rows],
+  );
+  const { bilan, avertsGaz, avertsElec } = useMemo(() => {
+    if (anneeNum == null)
+      return { bilan: null as Bilan | null, avertsGaz: [] as string[], avertsElec: [] as string[] };
+    const all = avertissements(facturesNorm, anneeNum);
     return {
-      bilan: construireBilan(normaliser(input, anneeNum), anneeNum, pcsNum),
-      averts: avertissements(input, anneeNum),
+      bilan: construireBilan(normaliser(facturesNorm, anneeNum), anneeNum, pcsNum),
+      // Chaque message est étiqueté « (gaz) » ou « (électricité) » → on l'affiche dans son onglet.
+      avertsGaz: all.filter((a) => a.includes("(gaz")),
+      avertsElec: all.filter((a) => a.includes("(électricité")),
     };
-  }, [rows, anneeNum, pcsNum]);
+  }, [facturesNorm, anneeNum, pcsNum]);
+
+  const source: "gaz" | "elec" = onglet === "elec" ? "elec" : "gaz";
+  const groupes = useMemo(() => grouperParCompteur(rows.filter((r) => r.source === source)), [rows, source]);
 
   return (
     <div className="flex flex-col gap-6">
-      {/* Réglages énergie */}
+      {/* Réglages énergie — au-dessus des onglets */}
       <fieldset className="flex flex-col gap-3 rounded-md border border-n200 p-4">
         <legend className="px-1 text-sm font-semibold text-navy">Réglages énergie</legend>
         <div className="flex flex-wrap gap-4">
@@ -262,160 +318,342 @@ export default function FacturesClient({
         </div>
       </fieldset>
 
-      {/* Liste des factures */}
-      <div className="flex items-center justify-between">
-        <h2 className="font-display text-lg font-bold text-navy">Factures ({rows.length})</h2>
-        <button
-          type="button"
-          onClick={ajouter}
-          disabled={adding}
-          className="h-11 rounded-md bg-amber px-4 text-sm font-medium text-navy hover:bg-amber-hover disabled:opacity-50"
-        >
-          + Ajouter une facture
-        </button>
-      </div>
+      {/* Onglets Gaz | Électricité | Bilan et textes */}
+      <nav className="flex gap-1 border-b border-n200" role="tablist">
+        {([
+          ["gaz", "Gaz"],
+          ["elec", "Électricité"],
+          ["bilan", "Bilan et textes"],
+        ] as [Onglet, string][]).map(([o, label]) => (
+          <button
+            key={o}
+            type="button"
+            role="tab"
+            aria-selected={onglet === o}
+            onClick={() => changeOnglet(o)}
+            className={`-mb-px border-b-2 px-4 py-2.5 text-sm font-medium ${
+              onglet === o ? "border-amber text-navy" : "border-transparent text-n500 hover:text-navy"
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </nav>
 
-      {rows.length === 0 ? (
-        <p className="text-sm text-n500">Aucune facture. Ajoutez-en une pour commencer la saisie.</p>
+      {onglet === "bilan" ? (
+        <Section4Bloc
+          annee={anneeNum}
+          bilan={bilan}
+          brouillons={brouillons}
+          titre={titre}
+          onTitre={setTitre}
+          s4={s4}
+          onS4={(p) => setS4((x) => ({ ...x, ...p }))}
+          onBlur={flushS4}
+          status={s4Status}
+          error={s4Error}
+        />
       ) : (
-        <ul className="flex flex-col gap-3">
-          {rows.map((r) => (
-            <FactureBloc
-              key={r.id}
-              projectId={projectId}
-              r={r}
-              anneeReference={anneeNum}
-              jours={joursPeriode(r)}
-              onPatch={(p) => patch(r.id, p)}
-              onConfirm={() => confirmer(r)}
-              onRouvrir={() => rouvrir(r)}
-              onDelete={() => supprimer(r)}
-            />
-          ))}
-        </ul>
-      )}
+        <div className="flex flex-col gap-5" data-onglet={source}>
+          {/* Avertissements de cohérence de CETTE source (non bloquants) */}
+          {(source === "gaz" ? avertsGaz : avertsElec).length > 0 && (
+            <div className="flex flex-col gap-1 rounded-md bg-amber-tint p-3 text-sm text-warning" role="alert">
+              {(source === "gaz" ? avertsGaz : avertsElec).map((a, i) => (
+                <span key={i}>⚠ {a}</span>
+              ))}
+            </div>
+          )}
 
-      {/* Avertissements de cohérence (non bloquants) */}
-      {averts.length > 0 && (
-        <div className="flex flex-col gap-1 rounded-md bg-amber-tint p-3 text-sm text-warning" role="alert">
-          {averts.map((a, i) => (
-            <span key={i}>⚠ {a}</span>
-          ))}
+          {groupes.length === 0 ? (
+            <p className="text-sm text-n500">
+              Aucune facture de {source === "gaz" ? "gaz" : "l’électricité"}. Ajoutez un compteur pour commencer.
+            </p>
+          ) : (
+            groupes.map((g) => (
+              <CompteurBloc
+                key={g.compteur || "__sans__"}
+                source={source}
+                compteur={g.compteur}
+                rows={g.rows}
+                anneeReference={anneeNum}
+                adding={adding}
+                onRename={(nouveau) => renommerCompteur(source, g.compteur, nouveau)}
+                onPatch={patch}
+                onConfirm={confirmer}
+                onRouvrir={rouvrir}
+                onDelete={supprimer}
+                onAjouter={() => {
+                  const last = g.rows[g.rows.length - 1];
+                  return ajouterLigne(source, g.compteur, last?.fin ? lendemain(last.fin) : null);
+                }}
+                onTabCreate={async () => {
+                  const last = g.rows[g.rows.length - 1];
+                  const id = await ajouterLigne(source, g.compteur, last?.fin ? lendemain(last.fin) : null);
+                  if (id) pendingFocus.current = id;
+                }}
+                registerDebutRef={(id, el) => debutRefs.current.set(id, el)}
+              />
+            ))
+          )}
+
+          <button
+            type="button"
+            onClick={() => ajouterCompteur(source)}
+            disabled={adding}
+            className="h-11 self-start rounded-md border border-navy px-4 text-sm font-medium text-navy hover:bg-n50 disabled:opacity-50"
+          >
+            + Ajouter un compteur
+          </button>
         </div>
       )}
-
-      {/* Section 4 — Référence énergétique (textes + titres + grand tableau) */}
-      <Section4Bloc
-        annee={anneeNum}
-        bilan={bilan}
-        brouillons={brouillons}
-        titre={titre}
-        onTitre={setTitre}
-        s4={s4}
-        onS4={(p) => setS4((x) => ({ ...x, ...p }))}
-        onBlur={flushS4}
-        status={s4Status}
-        error={s4Error}
-      />
     </div>
   );
 }
 
+function grouperParCompteur(srcRows: EditRow[]): { compteur: string; rows: EditRow[] }[] {
+  const groupes: { compteur: string; rows: EditRow[] }[] = [];
+  for (const r of srcRows) {
+    let g = groupes.find((g) => g.compteur === r.compteur);
+    if (!g) {
+      g = { compteur: r.compteur, rows: [] };
+      groupes.push(g);
+    }
+    g.rows.push(r);
+  }
+  return groupes;
+}
+
 // ---------------------------------------------------------------------------
-function FactureBloc({
-  projectId,
-  r,
+// Bloc d'un compteur : en-tête (numéro éditable) + grille de factures + ajout en bas.
+const GRID_GAZ = "md:grid-cols-[10rem_10rem_3.5rem_7rem_8rem_8rem_minmax(11rem,1fr)]";
+const GRID_ELEC = "md:grid-cols-[10rem_10rem_3.5rem_7rem_8rem_8rem_6rem_minmax(11rem,1fr)]";
+
+function CompteurBloc({
+  source,
+  compteur,
+  rows,
   anneeReference,
-  jours,
+  adding,
+  onRename,
   onPatch,
   onConfirm,
   onRouvrir,
   onDelete,
+  onAjouter,
+  onTabCreate,
+  registerDebutRef,
 }: {
-  projectId: string;
+  source: "gaz" | "elec";
+  compteur: string;
+  rows: EditRow[];
+  anneeReference: number | null;
+  adding: boolean;
+  onRename: (nouveau: string) => void;
+  onPatch: (id: string, p: Partial<EditRow>) => void;
+  onConfirm: (r: EditRow) => void;
+  onRouvrir: (r: EditRow) => void;
+  onDelete: (r: EditRow) => void;
+  onAjouter: () => void;
+  onTabCreate: () => void;
+  registerDebutRef: (id: string, el: HTMLInputElement | null) => void;
+}) {
+  // `compteur` fait partie de la `key` du bloc → un renommage remonte le composant et
+  // réinitialise `num` ; pas de synchronisation d'effet nécessaire.
+  const [num, setNum] = useState(compteur);
+  const grid = source === "elec" ? GRID_ELEC : GRID_GAZ;
+
+  return (
+    <section className="flex flex-col gap-3 rounded-md border border-n200 bg-n0 p-3" data-compteur={compteur || "sans-numero"}>
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-[11px] font-medium text-n500">Compteur</span>
+        <input
+          aria-label="Numéro de compteur"
+          value={num}
+          placeholder="Sans numéro"
+          onChange={(e) => setNum(e.target.value)}
+          onBlur={() => onRename(num.trim())}
+          onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }}
+          className="h-9 w-40 rounded-md border border-n200 bg-n0 px-2 text-sm font-mono text-navy outline-none focus:border-navy"
+        />
+        <span className="text-xs text-n500">{rows.length} facture{rows.length > 1 ? "s" : ""}</span>
+      </div>
+
+      {/* En-tête de colonnes (desktop) */}
+      <div className={`hidden gap-2 px-0 text-[11px] font-medium text-n500 md:grid ${grid}`}>
+        <span>Début</span>
+        <span>Fin</span>
+        <span>Jours</span>
+        <span>{source === "gaz" ? "Conso (m³)" : "Conso (kWh)"}</span>
+        <span>Total taxes incl.</span>
+        <span>Av. taxes</span>
+        {source === "elec" && <span>Puissance</span>}
+        <span>État</span>
+      </div>
+
+      <ul className="flex flex-col gap-2 md:gap-1">
+        {rows.map((r, i) => (
+          <FactureLigne
+            key={r.id}
+            r={r}
+            grid={grid}
+            source={source}
+            anneeReference={anneeReference}
+            jours={joursPeriode(r)}
+            isLast={i === rows.length - 1}
+            onPatch={(p) => onPatch(r.id, p)}
+            onConfirm={() => onConfirm(r)}
+            onRouvrir={() => onRouvrir(r)}
+            onDelete={() => onDelete(r)}
+            onTabCreate={onTabCreate}
+            registerDebutRef={(el) => registerDebutRef(r.id, el)}
+          />
+        ))}
+      </ul>
+
+      <button
+        type="button"
+        onClick={onAjouter}
+        disabled={adding}
+        className="h-10 self-start rounded-md bg-amber px-3 text-sm font-medium text-navy hover:bg-amber-hover disabled:opacity-50"
+      >
+        + Ajouter une facture
+      </button>
+    </section>
+  );
+}
+
+// Une ligne de la grille. Parcours Tab : Début → Fin → conso → Total → (Puissance) → ligne
+// suivante. Calendrier, Av.tx et boutons sont hors parcours (tabIndex={-1}).
+function FactureLigne({
+  r,
+  grid,
+  source,
+  anneeReference,
+  jours,
+  isLast,
+  onPatch,
+  onConfirm,
+  onRouvrir,
+  onDelete,
+  onTabCreate,
+  registerDebutRef,
+}: {
   r: EditRow;
+  grid: string;
+  source: "gaz" | "elec";
   anneeReference: number | null;
   jours: number | null;
+  isLast: boolean;
   onPatch: (p: Partial<EditRow>) => void;
   onConfirm: () => void;
   onRouvrir: () => void;
   onDelete: () => void;
+  onTabCreate: () => void;
+  registerDebutRef: (el: HTMLInputElement | null) => void;
 }) {
   const locked = r.statut === "confirme";
   const inp =
-    "h-10 rounded-md border border-n200 bg-n0 px-2 text-sm text-navy outline-none focus:border-navy disabled:bg-n50 disabled:text-n500";
+    "h-10 w-full rounded-md border border-n200 bg-n0 px-2 text-sm text-navy outline-none focus:border-navy disabled:bg-n50 disabled:text-n500 tabular-nums";
+  // Tab sur la dernière case de la dernière ligne (non vide) → crée une ligne.
+  const onLastKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key === "Tab" && !e.shiftKey && isLast && !locked && rowHasData(r)) {
+      e.preventDefault();
+      onTabCreate();
+    }
+  };
+
   return (
-    <li data-facture-row className="flex flex-col gap-3 rounded-md border border-n200 bg-n0 p-3">
-      <div className="flex flex-wrap items-end gap-3">
-        <label className="flex flex-col gap-1">
-          <span className="text-[11px] font-medium text-n500">Source</span>
-          <select aria-label="Source" value={r.source} disabled={locked} onChange={(e) => onPatch({ source: e.target.value as "gaz" | "elec" })} className={`${inp} w-28`}>
-            <option value="gaz">Gaz (m³)</option>
-            <option value="elec">Élec (kWh)</option>
-          </select>
-        </label>
-        <label className="flex flex-col gap-1">
-          <span className="text-[11px] font-medium text-n500">Compteur</span>
-          <input aria-label="Compteur" value={r.compteur} disabled={locked} onChange={(e) => onPatch({ compteur: e.target.value })} className={`${inp} w-32`} />
-        </label>
-        <div className="flex flex-col gap-1">
-          <span className="text-[11px] font-medium text-n500">Début</span>
-          <DateInput value={r.debut} anneeReference={anneeReference} disabled={locked} onChange={(iso) => onPatch({ debut: iso })} ariaLabel="Début de période" />
+    <li
+      data-facture-row
+      className={`grid grid-cols-1 items-start gap-x-3 gap-y-2 rounded-md border border-n100 p-2 md:gap-2 md:border-0 md:p-0 ${grid}`}
+    >
+      <Cell label="Début">
+        <DateInput
+          value={r.debut}
+          anneeReference={anneeReference}
+          disabled={locked}
+          onChange={(iso) => onPatch({ debut: iso })}
+          ariaLabel="Début de période"
+          inputRef={registerDebutRef}
+        />
+      </Cell>
+      <Cell label="Fin">
+        <DateInput
+          value={r.fin}
+          anneeReference={anneeReference}
+          disabled={locked}
+          onChange={(iso) => onPatch({ fin: iso })}
+          ariaLabel="Fin de période"
+        />
+      </Cell>
+      <Cell label="Jours">
+        <span data-jours className="flex h-10 items-center justify-center rounded-md bg-n50 text-sm font-mono text-navy">
+          {jours ?? "—"}
+        </span>
+      </Cell>
+      <Cell label={source === "gaz" ? "Conso (m³)" : "Conso (kWh)"}>
+        <input aria-label="Consommation" value={r.conso} inputMode="decimal" disabled={locked} onChange={(e) => onPatch({ conso: e.target.value })} className={inp} />
+      </Cell>
+      <Cell label="Total taxes incl. ($)">
+        <input
+          aria-label="Montant taxes incluses"
+          value={r.ttc}
+          inputMode="decimal"
+          disabled={locked}
+          onChange={(e) => onPatch({ ttc: e.target.value })}
+          onKeyDown={source === "gaz" ? onLastKeyDown : undefined}
+          className={inp}
+        />
+      </Cell>
+      <Cell label="Av. taxes ($)">
+        <div className="flex items-center gap-1">
+          <input
+            aria-label="Montant avant taxes"
+            value={r.avtx}
+            inputMode="decimal"
+            tabIndex={-1}
+            disabled={locked}
+            onChange={(e) => onPatch({ avtx: e.target.value, avtxManuel: true })}
+            className={inp}
+          />
+          {r.avtxManuel && r.ttc.trim() && !locked && (
+            <button type="button" tabIndex={-1} aria-label="Recalculer le montant avant taxes" onClick={() => onPatch({ avtxManuel: false, avtx: parseNombreFr(r.ttc) != null ? nombreFr(parseNombreFr(r.ttc)! / TAUX_TAXE, 2) : "" })} className="text-xs text-info underline">↺</button>
+          )}
+          {!r.avtxManuel && r.avtx && <span className="rounded-sm bg-info-tint px-1 text-[10px] text-info">calc.</span>}
         </div>
-        <div className="flex flex-col gap-1">
-          <span className="text-[11px] font-medium text-n500">Fin</span>
-          <DateInput value={r.fin} anneeReference={anneeReference} disabled={locked} onChange={(iso) => onPatch({ fin: iso })} ariaLabel="Fin de période" />
-        </div>
-        <label className="flex flex-col gap-1">
-          <span className="text-[11px] font-medium text-n500">Jours</span>
-          <span data-jours className="flex h-10 w-14 items-center justify-center rounded-md bg-n50 text-sm font-mono text-navy">
-            {jours ?? "—"}
-          </span>
-        </label>
-      </div>
-
-      <div className="flex flex-wrap items-end gap-3">
-        <label className="flex flex-col gap-1">
-          <span className="text-[11px] font-medium text-n500">{r.source === "gaz" ? "Conso (m³)" : "Conso (kWh)"}</span>
-          <input aria-label="Consommation" value={r.conso} inputMode="decimal" disabled={locked} onChange={(e) => onPatch({ conso: e.target.value })} className={`${inp} w-28`} />
-        </label>
-        <label className="flex flex-col gap-1">
-          <span className="text-[11px] font-medium text-n500">Montant taxes incl. ($)</span>
-          <input aria-label="Montant taxes incluses" value={r.ttc} inputMode="decimal" disabled={locked} onChange={(e) => onPatch({ ttc: e.target.value })} className={`${inp} w-32`} />
-        </label>
-        <label className="flex flex-col gap-1">
-          <span className="text-[11px] font-medium text-n500">
-            Montant av. taxes ($){" "}
-            {!r.avtxManuel && r.avtx && <span className="rounded-sm bg-info-tint px-1 text-[10px] text-info">calculé</span>}
-          </span>
-          <div className="flex items-center gap-1">
-            <input aria-label="Montant avant taxes" value={r.avtx} inputMode="decimal" disabled={locked} onChange={(e) => onPatch({ avtx: e.target.value, avtxManuel: true })} className={`${inp} w-32`} />
-            {r.avtxManuel && r.ttc.trim() && !locked && (
-              <button type="button" aria-label="Recalculer le montant avant taxes" onClick={() => onPatch({ avtxManuel: false, avtx: parseNombreFr(r.ttc) != null ? nombreFr(parseNombreFr(r.ttc)! / TAUX_TAXE, 2) : "" })} className="text-xs text-info underline">↺</button>
-            )}
-          </div>
-        </label>
-        {r.source === "elec" && (
-          <label className="flex flex-col gap-1">
-            <span className="text-[11px] font-medium text-n500">Puissance (kW)</span>
-            <input aria-label="Puissance appelée" value={r.puissance} inputMode="decimal" disabled={locked} onChange={(e) => onPatch({ puissance: e.target.value })} className={`${inp} w-28`} />
-          </label>
-        )}
-      </div>
-
-      <div className="flex items-center gap-3">
+      </Cell>
+      {source === "elec" && (
+        <Cell label="Puissance (kW)">
+          <input
+            aria-label="Puissance appelée"
+            value={r.puissance}
+            inputMode="decimal"
+            disabled={locked}
+            onChange={(e) => onPatch({ puissance: e.target.value })}
+            onKeyDown={onLastKeyDown}
+            className={inp}
+          />
+        </Cell>
+      )}
+      <Cell label="État" className="md:flex-row md:flex-wrap md:items-center md:gap-2">
         <StatutBadge statut={r.statut} />
         {locked ? (
-          <button type="button" onClick={onRouvrir} className="h-9 rounded-md border border-navy px-3 text-sm font-medium text-navy hover:bg-n50">Rouvrir</button>
+          <button type="button" tabIndex={-1} onClick={onRouvrir} className="h-9 rounded-md border border-navy px-3 text-xs font-medium text-navy hover:bg-n50">Rouvrir</button>
         ) : (
-          <button type="button" onClick={onConfirm} className="h-9 rounded-md bg-amber px-3 text-sm font-medium text-navy hover:bg-amber-hover">Confirmer</button>
+          <button type="button" tabIndex={-1} onClick={onConfirm} className="h-9 rounded-md bg-amber px-3 text-xs font-medium text-navy hover:bg-amber-hover">Confirmer</button>
         )}
-        <Link href={`/dossiers/${projectId}/factures/${r.id}`} className="text-sm text-info underline underline-offset-2">
-          📎 Fichier{r.fichierPath ? " ✓" : ""}
-        </Link>
-        <button type="button" onClick={onDelete} className="ml-auto text-sm text-error underline underline-offset-2">Supprimer</button>
-      </div>
+        <button type="button" tabIndex={-1} onClick={onDelete} aria-label="Supprimer la facture" className="text-xs text-error underline underline-offset-2">Suppr.</button>
+      </Cell>
     </li>
+  );
+}
+
+function Cell({ label, children, className }: { label: string; children: React.ReactNode; className?: string }) {
+  return (
+    <div className={`flex flex-col gap-1 ${className ?? ""}`}>
+      <span className="text-[11px] font-medium text-n500 md:hidden">{label}</span>
+      {children}
+    </div>
   );
 }
 
@@ -426,7 +664,7 @@ const MOIS_LONG = [
   "Janvier","Février","Mars","Avril","Mai","Juin",
   "Juillet","Août","Septembre","Octobre","Novembre","Décembre",
 ];
-const NBSP = " ";
+const NBSP = " ";
 const fmtEnt = (v: Cell) => (v == null ? null : nombreFr(v, 0));
 const fmtCout = (v: Cell) => (v == null ? null : montantFr(v)); // 2 déc. + « $ »
 const fmtCoutTot = (v: Cell) => (v == null ? null : `${nombreFr(v, 0)}${NBSP}$`); // entier + « $ »

@@ -20,12 +20,16 @@ export default function DateInput({
   disabled,
   onChange,
   ariaLabel,
+  inputRef,
+  onFocusCell,
 }: {
   value: string;
   anneeReference: number | null;
   disabled?: boolean;
   onChange: (iso: string) => void;
   ariaLabel: string;
+  inputRef?: React.Ref<HTMLInputElement>;
+  onFocusCell?: () => void;
 }) {
   const [text, setText] = useState(() => isoVers(value, "jj"));
   const [note, setNote] = useState(() => isoVers(value, "enLettres"));
@@ -64,13 +68,14 @@ export default function DateInput({
     <div className="flex flex-col gap-0.5">
       <div className="flex items-center gap-1">
         <input
+          ref={inputRef}
           type="text"
           aria-label={ariaLabel}
           value={text}
           disabled={disabled}
           placeholder="JJ/MM/AAAA"
           inputMode="numeric"
-          onFocus={() => (focusRef.current = true)}
+          onFocus={() => { focusRef.current = true; onFocusCell?.(); }}
           onChange={(e) => setText(e.target.value)}
           onBlur={() => {
             focusRef.current = false;
@@ -86,6 +91,7 @@ export default function DateInput({
         />
         <input
           type="date"
+          tabIndex={-1}
           aria-label={`${ariaLabel} (calendrier)`}
           value={value}
           disabled={disabled}

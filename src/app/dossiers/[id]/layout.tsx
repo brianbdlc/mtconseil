@@ -15,7 +15,7 @@ export default async function DossierLayout({
     .single();
 
   return (
-    <main className="mx-auto w-full max-w-5xl flex-1 px-6 py-8">
+    <main className="mx-auto w-full max-w-[1200px] flex-1 px-6 py-8">
       <Link
         href="/dossiers"
         className="text-sm text-n500 underline underline-offset-4"

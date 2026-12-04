@@ -23,7 +23,9 @@ export default async function FichesPage({
   const ids = idLabels(cards ?? []);
 
   return (
-    <div className="flex flex-col gap-4">
+    // Largeur conservée (le shell est passé à 1200px pour les Factures ; les autres onglets
+    // gardent leur cap d'origine).
+    <div className="flex max-w-5xl flex-col gap-4">
       <div className="flex items-center justify-between">
         <h2 className="font-display text-lg font-bold text-navy">
           Fiches d&apos;équipement
