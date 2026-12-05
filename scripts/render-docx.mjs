@@ -59,7 +59,7 @@ for (const [marqueur, nom] of [
   ["ÉLE (GJ)", "s4-elec.png"],
   ["Coût totaux", "s4-bilan.png"],
   ["Coût moyen", "s4-coutmoyen.png"],
-  ["GES (t CO", "s4-ratio.png"],
+  ["Gaz à effet de serre", "s4-ratio.png"],
 ]) {
   const sec = page.locator("section.docx").filter({ hasText: marqueur }).first();
   if (await sec.count()) {

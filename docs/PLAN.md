@@ -199,10 +199,18 @@ Lecture **assistée par l'IA des factures PDF uniquement** (les photos restent s
 > l'empreinte GLOBALE → toute section confirmée d'un dossier à factures confirmées passera
 > « données modifiées » au déploiement (reconfirmation unique, cf. description de PR).
 >
-> **Écarts avec le modèle (corrigés, à consigner)** : 4.3.2 « 78 % » → résultat réel ;
-> « de de » → « de » + reformulation ; annonces A/B « …et de climatisation » ; Fig D « coût » →
-> « coûts » ; Fig B « dégrés » → « degrés » ; kg CO₂/m² 162,4 → résultat (division, pas arrondi) ;
-> fournisseurs lus des champs du bâtiment (jamais en dur) ; GES « t CO₂ éq. » ; « Coûts (av.tx) ».
+> **Écarts avec le modèle (comparés à `document.xml` + captures tableaux 4/5, corrigés)** :
+> 4.3.2 « 78 % » → résultat réel ; « de de » → « de » ; annonces A/B gardent « montre … durant la
+> période de référence » + ajout « et de climatisation » (les figures tracent les deux séries DJ) ;
+> figures C/D sans annonce (comme le modèle) ; légende Fig C « …et degrés-jours » → « …durant
+> l'année de référence » ; Fig B « Consommation électrique » → « Consommation annuelle électrique » ;
+> Fig E « Consommation d'énergie » → « Répartition d'énergie » ; Fig D « coût » → « coûts » ;
+> provenance déplacée en 4.3.2 (« Ces consommations normalisées sont basées sur les factures
+> énergétiques de/d' … respectivement », élision auto, omise si un fournisseur manque) ; tableau 5
+> en-tête « Gaz à effet de serre (GES) », unité « t CO₂ éq. » (de « T_CO2_équiv »), valeur+% côte à
+> côte sans trait, 1re colonne du tableau 4 à gauche ; légendes tableaux « Coût moyen d'énergie » /
+> « Ratio de consommation d'énergie » (sans suffixe) ; kg CO₂/m² 162,4 → résultat (division) ;
+> « Coûts (av.tx) » sans point ; « 28 % » avec espace. Captures `docs/reference/` non versionnées.
 
 ### Ce qu'on livre
 Une seule fonction pure **`construireBilan(...)`** calcule tout le dérivé (totaux, moyennes, %, GES, intensités, degrés-jours base 18 °C) à partir des valeurs **normalisées confirmées** (Phase 7) ; tableaux, graphiques et textes la **lisent, aucun ne recalcule** (R6). **GJ = valeur maîtresse** : kWh équiv. gaz = GJ non arrondi × 277,7778 (ne pas utiliser 10,53 kWh/m³ ; tolérance 0,1 % sur la colonne kWh équiv. au test de comparaison).
