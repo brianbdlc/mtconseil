@@ -39,6 +39,10 @@ import type { FiguresPng } from "./section4Figures";
 const FONT = "Fira Sans";
 const GREY = "D9D9D9";
 const CONTENT_DXA = 9518; // largeur utile (cf. report.ts)
+// Padding de cellule resserré pour les 3 grands tableaux (gaz/élec/bilan). Le défaut Word
+// (~108 dxa L/R) ronge trop les colonnes étroites du bilan (12 colonnes) → mots/nombres
+// coupés. ~30 dxa libère ~150 dxa par colonne sans que les valeurs touchent les filets.
+const CELL_MARGINS = { top: 10, bottom: 10, left: 30, right: 30 };
 const NBSP = " ";
 
 const MOIS = [
@@ -128,6 +132,7 @@ function s4Table(cols: number[], blackAfter: Set<number>, rows: CellSpec[][], si
       return new TableCell({
         columnSpan: span > 1 ? span : undefined,
         verticalAlign: VerticalAlign.CENTER,
+        margins: CELL_MARGINS,
         shading: cell.head ? { type: ShadingType.CLEAR, color: "auto", fill: GREY } : undefined,
         borders: { top, bottom, left, right },
         children: cellParas(cell.text.split("\n"), { bold: cell.bold ?? cell.head, size }),
@@ -204,7 +209,9 @@ function tableauElec(b: Bilan): Table {
 
 // --- Tableau 3 (bilan) : gaz + élec + total (12 colonnes) ---------------------------
 function tableauBilan(b: Bilan): Table {
-  const cols = [760, 520, 820, 980, 760, 900, 900, 980, 760, 900, 560, 678];
+  // Largeurs rééquilibrées (somme = 9518) : plus de place aux colonnes au contenu long
+  // (Mois « Septembre », Coût « 236 400,00 $ », kWh équiv.), moins à « jours »/« GJ ».
+  const cols = [780, 440, 760, 1030, 700, 900, 880, 1030, 740, 880, 500, 878];
   const head1: CellSpec[] = [
     { text: `Année ${b.annee}`, span: 2, head: true },
     { text: "Gaz naturel", span: 4, head: true },
