@@ -3,9 +3,10 @@
 // Partagé par les actions rédaction, la page rédaction et l'export — une seule source.
 
 import { createClient } from "@/lib/supabase/server";
-import { sourceData, facturesTexte } from "@/lib/ai/sourceData";
+import { sourceData, facturesTexte, bilanDeriveTexte } from "@/lib/ai/sourceData";
 import { normaliser, type FactureNorm } from "@/lib/factures/normalize";
 import { PCS_DEFAUT_MJ_M3 } from "@/lib/energyParams";
+import { chargerBilan } from "@/lib/report/bilanDossier";
 
 export async function chargerDonnees(
   supabase: Awaited<ReturnType<typeof createClient>>,
@@ -54,11 +55,25 @@ export async function chargerDonnees(
     txtFactures = facturesTexte(normaliser(normInput, settings.annee_reference), pcs);
   }
 
+  // Valeurs annuelles dérivées (Q6/Q7) : enrichissent le prompt ET l'empreinte. construireBilan
+  // via chargerBilan = source unique du dérivé (R6) ; DJ/facteurs seulement si bloc confirmé, DJ
+  // seulement si année OK (gating fait dans chargerBilan). ATTENTION : enrichir le snapshot
+  // CHANGE l'empreinte globale → au déploiement, toute section confirmée d'un dossier à factures
+  // confirmées passera « données modifiées » (reconfirmation unique requise, cf. PR). On ne
+  // réécrit JAMAIS les empreintes en base pour masquer ce changement.
+  let txtDerive: string | undefined;
+  const { bilan, dj } = await chargerBilan(supabase, projectId);
+  if (bilan) {
+    const t = bilanDeriveTexte(bilan, dj);
+    if (t) txtDerive = t;
+  }
+
   return {
     donnees: sourceData({
       building: buildingRow,
       cards: cards ?? [],
       facturesTexte: txtFactures,
+      bilanDeriveTexte: txtDerive,
     }),
     batimentConfirme: !!buildingRow,
   };

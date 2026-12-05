@@ -6,6 +6,10 @@ export const TAUX_TAXE = 1.14975;
 /** Pouvoir calorifique Énergir par défaut (MJ/m³), provisoire, modifiable par dossier. */
 export const PCS_DEFAUT_MJ_M3 = 37.89;
 
+/** Base des degrés-jours (°C) : 18 pour tout le projet (chauffage ET climatisation). Constante
+ *  unique — utilisée dans les calculs section 4, les libellés écran et les légendes de figures. */
+export const BASE_DJ = 18;
+
 // Titres par défaut des tableaux de la section 4 (copie exacte du modèle MT Conseil :
 // apostrophe courbe ’, tiret cadratin –). Affichés en gris (placeholder) si le champ est
 // vide ; c'est alors ce défaut qui est exporté. Source unique UI + Word.

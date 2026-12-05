@@ -267,6 +267,47 @@ export async function saveSection4Texts(
   return { error: null };
 }
 
+// Bloc « Degrés-jours et facteurs GES » (Phase 8, R1). Upsert PARTIEL (ne touche pas PCS/année/
+// textes). Toute sauvegarde repasse le bloc en « brouillon » : le Word ne lit DJ/facteurs que
+// confirmés. `degres_jours` = { annee, chauffage:(num|null)[12], climatisation:(num|null)[12] }.
+export type S4Donnees = {
+  degres_jours: { annee: number | null; chauffage: (number | null)[]; climatisation: (number | null)[] } | null;
+  facteur_ges_gaz: number | null;
+  facteur_ges_gaz_source: string | null;
+  facteur_ges_elec: number | null;
+  facteur_ges_elec_source: string | null;
+};
+export async function saveS4Donnees(projectId: string, v: S4Donnees): Promise<{ error: string | null }> {
+  const supabase = await client();
+  const { error } = await supabase.from("energy_settings").upsert(
+    {
+      project_id: projectId,
+      degres_jours: v.degres_jours,
+      facteur_ges_gaz: v.facteur_ges_gaz,
+      facteur_ges_gaz_source: v.facteur_ges_gaz_source,
+      facteur_ges_elec: v.facteur_ges_elec,
+      facteur_ges_elec_source: v.facteur_ges_elec_source,
+      s4_donnees_statut: "brouillon",
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: "project_id" },
+  );
+  if (error) return { error: `${error.message}${error.code ? ` (${error.code})` : ""}` };
+  revalidatePath(`/dossiers/${projectId}/factures`);
+  return { error: null };
+}
+
+/** Confirme (ou rouvre) le bloc DJ+facteurs (R1). */
+export async function setS4DonneesStatut(projectId: string, statut: "brouillon" | "confirme") {
+  const supabase = await client();
+  const { error } = await supabase.from("energy_settings").upsert(
+    { project_id: projectId, s4_donnees_statut: statut, updated_at: new Date().toISOString() },
+    { onConflict: "project_id" },
+  );
+  if (error) throw error;
+  revalidatePath(`/dossiers/${projectId}/factures`);
+}
+
 // PCS seul (depuis le bloc gaz d'une facture). Upsert ciblé : n'écrit que la colonne PCS
 // → ne touche pas annee_reference d'une ligne existante (PostgREST met à jour les seules
 // colonnes fournies on conflict).

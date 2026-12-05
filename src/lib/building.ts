@@ -18,6 +18,12 @@ export type BuildingFields = {
   // Bloc « Alimentation en énergie »
   elec: Field;
   gaz: Field;
+  // Fournisseurs + nombre de compteurs (US-38 : cohérence nb compteurs ↔ factures ;
+  // provenance des phrases section 4). Champs 3 états, stockés dans `fields` (pas de colonne).
+  fournisseur_elec: Field;
+  fournisseur_gaz: Field;
+  nb_compteurs_elec: Field;
+  nb_compteurs_gaz: Field;
   // Listes
   zones: Zone[];
   autres_batiment: Autre[];
@@ -37,6 +43,14 @@ const FIXED = [
   "gaz",
 ] as const;
 
+// Champs 3 états rangés dans le jsonb `fields` (pas de colonne dédiée → pas de migration).
+const JSON_FIELDS = [
+  "fournisseur_elec",
+  "fournisseur_gaz",
+  "nb_compteurs_elec",
+  "nb_compteurs_gaz",
+] as const;
+
 export const EMPTY_BUILDING: BuildingFields = {
   superficie_brute_totale: { ...EMPTY_FIELD },
   annee_construction: { ...EMPTY_FIELD },
@@ -45,6 +59,10 @@ export const EMPTY_BUILDING: BuildingFields = {
   usage_principal: { ...EMPTY_FIELD },
   elec: { ...EMPTY_FIELD },
   gaz: { ...EMPTY_FIELD },
+  fournisseur_elec: { ...EMPTY_FIELD },
+  fournisseur_gaz: { ...EMPTY_FIELD },
+  nb_compteurs_elec: { ...EMPTY_FIELD },
+  nb_compteurs_gaz: { ...EMPTY_FIELD },
   zones: [],
   autres_batiment: [],
   autres_energie: [],
@@ -58,6 +76,16 @@ function fieldFromRow(row: Record<string, unknown>, name: string): Field {
   const etat = row[`${name}_etat`];
   return {
     valeur: typeof row[name] === "string" ? (row[name] as string) : "",
+    etat: etat === "nd" || etat === "so" ? etat : "valeur",
+  };
+}
+
+// Field 3 états rangé dans le jsonb : { valeur, etat }. Absent → EMPTY_FIELD.
+function fieldFromJson(x: unknown): Field {
+  const o = (x ?? {}) as Record<string, unknown>;
+  const etat = o.etat;
+  return {
+    valeur: typeof o.valeur === "string" ? o.valeur : "",
     etat: etat === "nd" || etat === "so" ? etat : "valeur",
   };
 }
@@ -86,6 +114,7 @@ export function parseBuildingRow(row: unknown): BuildingFields {
   const f = (o.fields ?? {}) as Record<string, unknown>;
   const out = { ...EMPTY_BUILDING };
   for (const name of FIXED) out[name] = fieldFromRow(o, name);
+  for (const name of JSON_FIELDS) out[name] = fieldFromJson(f[name]);
   return {
     ...out,
     zones: Array.isArray(f.zones) ? (f.zones as unknown[]).map(oneZone) : [],
@@ -105,13 +134,15 @@ export function toBuildingColumns(bf: BuildingFields): Record<string, unknown> {
     cols[name] = bf[name].valeur.trim() || null;
     cols[`${name}_etat`] = bf[name].etat;
   }
-  cols.fields = {
+  const fields: Record<string, unknown> = {
     zones: bf.zones,
     autres_batiment: bf.autres_batiment,
     autres_energie: bf.autres_energie,
     ecart_voulu: bf.ecart_voulu,
     ecart_note: bf.ecart_note,
   };
+  for (const name of JSON_FIELDS) fields[name] = bf[name];
+  cols.fields = fields;
   return cols;
 }
 
@@ -126,6 +157,25 @@ export function buildingPhotos(row: unknown): { path: string; titre: string }[] 
 }
 
 // --- Règles métier -----------------------------------------------------------
+
+/** Valeur réelle d'un Field (etat « valeur » + non vide), sinon null. */
+function valeurReelle(f: Field): string | null {
+  return f.etat === "valeur" && f.valeur.trim() !== "" ? f.valeur.trim() : null;
+}
+
+/** Fournisseurs renseignés (Q5 provenance section 4). null si vide/n-d/« - ». */
+export function fournisseursBatiment(bf: BuildingFields): { elec: string | null; gaz: string | null } {
+  return { elec: valeurReelle(bf.fournisseur_elec), gaz: valeurReelle(bf.fournisseur_gaz) };
+}
+
+/** Nombre de compteurs renseigné par source (US-38a). null si vide/n-d/« - »/illisible. */
+export function compteursBatiment(bf: BuildingFields): { elec: number | null; gaz: number | null } {
+  const n = (f: Field) => {
+    const v = valeurReelle(f);
+    return v != null ? parseNombreFr(v) : null;
+  };
+  return { elec: n(bf.nb_compteurs_elec), gaz: n(bf.nb_compteurs_gaz) };
+}
 
 /** US-21 : confirmable seulement si la superficie brute totale a une vraie valeur. */
 export function confirmable(bf: BuildingFields): boolean {

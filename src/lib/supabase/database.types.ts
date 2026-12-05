@@ -138,9 +138,15 @@ export type Database = {
       energy_settings: {
         Row: {
           annee_reference: number | null
+          degres_jours: Json | null
+          facteur_ges_elec: number | null
+          facteur_ges_elec_source: string | null
+          facteur_ges_gaz: number | null
+          facteur_ges_gaz_source: string | null
           id: string
           pouvoir_calorifique_mj_m3: number
           project_id: string
+          s4_donnees_statut: string
           texte_s4_intro: string | null
           texte_s41_gaz: string | null
           texte_s42_elec: string | null
@@ -152,9 +158,15 @@ export type Database = {
         }
         Insert: {
           annee_reference?: number | null
+          degres_jours?: Json | null
+          facteur_ges_elec?: number | null
+          facteur_ges_elec_source?: string | null
+          facteur_ges_gaz?: number | null
+          facteur_ges_gaz_source?: string | null
           id?: string
           pouvoir_calorifique_mj_m3?: number
           project_id: string
+          s4_donnees_statut?: string
           texte_s4_intro?: string | null
           texte_s41_gaz?: string | null
           texte_s42_elec?: string | null
@@ -166,9 +178,15 @@ export type Database = {
         }
         Update: {
           annee_reference?: number | null
+          degres_jours?: Json | null
+          facteur_ges_elec?: number | null
+          facteur_ges_elec_source?: string | null
+          facteur_ges_gaz?: number | null
+          facteur_ges_gaz_source?: string | null
           id?: string
           pouvoir_calorifique_mj_m3?: number
           project_id?: string
+          s4_donnees_statut?: string
           texte_s4_intro?: string | null
           texte_s41_gaz?: string | null
           texte_s42_elec?: string | null

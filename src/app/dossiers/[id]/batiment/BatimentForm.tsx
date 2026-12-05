@@ -162,6 +162,12 @@ export default function BatimentForm({
       <Groupe titre="Alimentation en énergie">
         <Field3State label="Électricité (fournisseur / entrée)" value={bf.elec} disabled={locked} onChange={(f) => set("elec", f)} />
         <Field3State label="Gaz (fournisseur / présence)" value={bf.gaz} disabled={locked} onChange={(f) => set("gaz", f)} />
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field3State label="Fournisseur d'électricité" value={bf.fournisseur_elec} disabled={locked} onChange={(f) => set("fournisseur_elec", f)} />
+          <Field3State label="Fournisseur de gaz" value={bf.fournisseur_gaz} disabled={locked} onChange={(f) => set("fournisseur_gaz", f)} />
+          <Field3State label="Nombre de compteurs d'électricité" value={bf.nb_compteurs_elec} disabled={locked} onChange={(f) => set("nb_compteurs_elec", f)} />
+          <Field3State label="Nombre de compteurs de gaz" value={bf.nb_compteurs_gaz} disabled={locked} onChange={(f) => set("nb_compteurs_gaz", f)} />
+        </div>
         <ListeAutres
           autres={bf.autres_energie}
           disabled={locked}

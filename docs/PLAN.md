@@ -147,7 +147,7 @@ Suivi des dépendances source → section : quand une donnée source confirmée 
 ### Ce qu'on livre
 Onglet Factures : l'ingénieur **saisit chaque facture une par une** (source gaz/élec, compteur, début et fin de période, consommation, montant taxes incluses, montant avant taxes proposé = total ÷ taux de taxe et corrigeable, puissance appelée pour l'élec). Téléversement de la **photo ou du PDF** de la facture, affichée à côté (zoom + rotation) pour recopier et vérifier — **pas de lecture automatique** ici (reportée Phase 7b). Le **code normalise** les périodes en **12 mois civils au prorata des jours** (consommation et coût), **par compteur puis en somme** ; conversions gaz (m³ → GJ → kWh équiv.) et élec (kWh → GJ) avec pouvoir calorifique modifiable (R6). Seules les données confirmées servent ; un mois sans facture ou une valeur « n/d » reste **« manquant » et n'est jamais estimé**.
 
-Note code : l'onglet Factures clone le patron « Fiches » (liste + sous-page, `Field3State`, `useAutosave`, `StatutBadge`, HEIC) ; les taux de taxe vont dans `src/lib/energyParams.ts`, le pouvoir calorifique + la base DJ par dossier dans `energy_settings`. Les **valeurs normalisées confirmées sont branchées dans `chargerDonnees`/`sourceData`** pour que la péremption (Phase 6) détecte « donnée modifiée depuis la confirmation » — pas de nouvelle empreinte. Un script `npm test` (`tsx`) couvre les calculs et tourne en CI.
+Note code : l'onglet Factures clone le patron « Fiches » (liste + sous-page, `Field3State`, `useAutosave`, `StatutBadge`, HEIC) ; les taux de taxe vont dans `src/lib/energyParams.ts`, le pouvoir calorifique par dossier dans `energy_settings`. (Correctif Phase 8 : la **base DJ est une constante** `BASE_DJ=18` dans `energyParams.ts`, pas une colonne par dossier.) Les **valeurs normalisées confirmées sont branchées dans `chargerDonnees`/`sourceData`** pour que la péremption (Phase 6) détecte « donnée modifiée depuis la confirmation » — pas de nouvelle empreinte. Un script `npm test` (`tsx`) couvre les calculs et tourne en CI.
 
 Note UX (2026-12-03, refonte) : l'onglet Factures a évolué d'une liste plate vers une saisie **par source → par compteur** (onglets Gaz / Électricité / Bilan et textes via `?onglet=`, réglages au-dessus). Grille tabulaire par compteur avec **navigation Tab** (création de ligne en bout de grille), **bande de couverture 12 mois** par compteur, **panneau fichier à côté** (la page `factures/[factureId]` est supprimée, `FactureFichier` réutilisé), **confirmation en groupe** (résumé in-page) et **cellules du grand tableau cliquables → facture source**. La couverture et la répartition mois→factures sont des **fonctions pures partagées** (`couverture`, `repartitionMois`) — `normaliserSource` les consomme, sortie identique. Course autosave corrigée (timers par ligne annulés au confirm). Aucune migration, aucune dépendance. Réf. `docs/reference/prompt-ux-factures.md`.
 
@@ -183,12 +183,34 @@ Lecture **assistée par l'IA des factures PDF uniquement** (les photos restent s
 
 **User stories** : US-34, US-35, US-36, US-37, US-38 (+ R6, R7)
 
-> **Partiellement livré** (branche `feat/section-4-textes-tableaux`) : `construireBilan`
-> (pure), les 4 textes rédigés à la main + titres de tableaux (`energy_settings`), et les
-> **3 vrais tableaux Word** (gaz, électricité, bilan) exportés sous « Référence énergétique »
-> — mois civils exacts et GJ entiers (sans les erreurs du modèle : 367 jours, mois décalés).
-> **Restent** : graphiques (figures A–E), degrés-jours, phrases d'annonce des figures,
-> tableaux 4/5, 4.3.1/4.3.2, rédaction IA du texte 4.3, avertissements de cohérence § US-38.
+> **Livré** (branche `feat/phase-8`) : `construireBilan` (pure) étendu avec tous les dérivés
+> (coûts moyens, coût/GJ + rapport, %, GES t+%, intensités /pi² /m²) ; les 3 tableaux Word
+> existants + **tableaux 4/5 (Coût moyen, Ratio)** ; **figures A–E** (SVG pur partagé écran+Word,
+> rasterisées via @resvg/resvg-js + Fira Sans) ; **phrases fixes** (annonces conditionnelles,
+> 4.3.1/4.3.2, provenance fournisseurs) ; **degrés-jours + facteurs GES** saisis (bloc confirmable
+> `s4_donnees_statut`, R1) ; **avertissements de cohérence** (`bilanCoherence` + nb compteurs +
+> coût/unité aberrant, US-38) sur l'onglet Bilan et la page Export ; péremption : dérivés (DJ/
+> facteurs si confirmés) dans l'empreinte (Option A — reconfirmation unique après déploiement).
+> **Reste optionnel** : rédaction IA du texte 4.3 (le type de section « Analyse du bilan » existe
+> déjà, Phase 5) ; validation visuelle des figures/tableaux avec Brian (checkpoints) ; lecture
+> automatique des DJ (saisie manuelle en attendant, source à confirmer avec Luis).
+>
+> **Empreinte par section** = amélioration future (non affinée ici) : enrichir le snapshot change
+> l'empreinte GLOBALE → toute section confirmée d'un dossier à factures confirmées passera
+> « données modifiées » au déploiement (reconfirmation unique, cf. description de PR).
+>
+> **Écarts avec le modèle (comparés à `document.xml` + captures tableaux 4/5, corrigés)** :
+> 4.3.2 « 78 % » → résultat réel ; « de de » → « de » ; annonces A/B gardent « montre … durant la
+> période de référence » + ajout « et de climatisation » (les figures tracent les deux séries DJ) ;
+> figures C/D sans annonce (comme le modèle) ; légende Fig C « …et degrés-jours » → « …durant
+> l'année de référence » ; Fig B « Consommation électrique » → « Consommation annuelle électrique » ;
+> Fig E « Consommation d'énergie » → « Répartition d'énergie » ; Fig D « coût » → « coûts » ;
+> provenance déplacée en 4.3.2 (« Ces consommations normalisées sont basées sur les factures
+> énergétiques de/d' … respectivement », élision auto, omise si un fournisseur manque) ; tableau 5
+> en-tête « Gaz à effet de serre (GES) », unité « t CO₂ éq. » (de « T_CO2_équiv »), valeur+% côte à
+> côte sans trait, 1re colonne du tableau 4 à gauche ; légendes tableaux « Coût moyen d'énergie » /
+> « Ratio de consommation d'énergie » (sans suffixe) ; kg CO₂/m² 162,4 → résultat (division) ;
+> « Coûts (av.tx) » sans point ; « 28 % » avec espace. Captures `docs/reference/` non versionnées.
 
 ### Ce qu'on livre
 Une seule fonction pure **`construireBilan(...)`** calcule tout le dérivé (totaux, moyennes, %, GES, intensités, degrés-jours base 18 °C) à partir des valeurs **normalisées confirmées** (Phase 7) ; tableaux, graphiques et textes la **lisent, aucun ne recalcule** (R6). **GJ = valeur maîtresse** : kWh équiv. gaz = GJ non arrondi × 277,7778 (ne pas utiliser 10,53 kWh/m³ ; tolérance 0,1 % sur la colonne kWh équiv. au test de comparaison).

@@ -19,7 +19,9 @@ import {
   type RepartitionMois,
 } from "@/lib/factures/normalize";
 import { construireBilan, type Bilan, type BilanMois, type Cell } from "@/lib/factures/bilan";
-import { avertissements } from "@/lib/factures/coherence";
+import { avertissements, bilanCoherence, coherenceCompteurs, coutUniteAberrant } from "@/lib/factures/coherence";
+import { figureA, figureB, figureC, figureD, figureE, type Serie } from "@/lib/charts/figures";
+import { BASE_DJ } from "@/lib/energyParams";
 import { useAutosave } from "@/lib/useAutosave";
 import StatutBadge from "@/components/StatutBadge";
 import DateInput from "./DateInput";
@@ -33,6 +35,8 @@ import {
   deleteFacture,
   saveEnergySettings,
   saveSection4Texts,
+  saveS4Donnees,
+  setS4DonneesStatut,
   type FactureRow,
   type FacturePayload,
   type Section4Texts,
@@ -42,6 +46,17 @@ const MOIS = ["Jan","Fév","Mar","Avr","Mai","Juin","Juil","Août","Sep","Oct","
 const DAY = 86_400_000;
 
 type Onglet = "gaz" | "elec" | "bilan";
+
+// --- Degrés-jours / facteurs : conversions saisie ↔ nombre --------------------
+// Case vide = null (manquant) ; « 0 » = valeur réelle. Virgule décimale acceptée.
+const numToStr = (n: number | null | undefined) => (n == null ? "" : String(n).replace(".", ","));
+function djToStrings(arr: (number | null)[] | undefined): string[] {
+  return Array.from({ length: 12 }, (_, i) => numToStr(arr?.[i] ?? null));
+}
+function strToNum(s: string): number | null {
+  return parseNombreFr(s); // null si vide/illisible ; 0 reste 0
+}
+const strsToNums = (arr: string[]): (number | null)[] => arr.map(strToNum);
 
 type EditRow = {
   id: string;
@@ -102,6 +117,9 @@ function lendemain(iso: string): string {
 }
 const rowHasData = (r: EditRow) => !!(r.debut || r.fin || r.conso || r.ttc || r.puissance);
 
+type DjInit = { annee: number | null; chauffage: (number | null)[]; climatisation: (number | null)[] } | null;
+type FacteursInit = { gaz: number | null; gazSource: string; elec: number | null; elecSource: string };
+
 export default function FacturesClient({
   projectId,
   initialRows,
@@ -109,6 +127,11 @@ export default function FacturesClient({
   initialAnnee,
   initialTitre,
   initialS4,
+  initialDj,
+  initialFacteurs,
+  initialS4Statut,
+  superficiePi2,
+  compteurs,
 }: {
   projectId: string;
   initialRows: FactureRow[];
@@ -116,12 +139,28 @@ export default function FacturesClient({
   initialAnnee: number | null;
   initialTitre: string;
   initialS4: Section4Texts;
+  initialDj: DjInit;
+  initialFacteurs: FacteursInit;
+  initialS4Statut: string;
+  superficiePi2: number | null;
+  compteurs: { elec: number | null; gaz: number | null };
 }) {
   const [rows, setRows] = useState<EditRow[]>(initialRows.map(fromDb));
   const [pcs, setPcs] = useState(String(initialPcs));
   const [annee, setAnnee] = useState(initialAnnee != null ? String(initialAnnee) : "");
   const [titre, setTitre] = useState(initialTitre);
   const [s4, setS4] = useState<Section4Texts>(initialS4);
+  // --- Bloc « Degrés-jours et facteurs GES » (Phase 8) ---------------------
+  const [djCh, setDjCh] = useState<string[]>(() => djToStrings(initialDj?.chauffage));
+  const [djCl, setDjCl] = useState<string[]>(() => djToStrings(initialDj?.climatisation));
+  const [facteurs, setFacteurs] = useState({
+    gaz: numToStr(initialFacteurs.gaz),
+    gazSource: initialFacteurs.gazSource,
+    elec: numToStr(initialFacteurs.elec),
+    elecSource: initialFacteurs.elecSource,
+  });
+  const [s4Statut, setS4Statut] = useState(initialS4Statut);
+  const djAnneeSaved = initialDj?.annee ?? null; // année enregistrée AVEC les valeurs
   const [adding, setAdding] = useState(false);
   // Ligne sélectionnée (panneau fichier). Champs pré-remplis en basse confiance par l'IA :
   // anneau ambre `${rowId}:${champ}` jusqu'à vérification humaine. Avertissement de lecture.
@@ -369,7 +408,13 @@ export default function FacturesClient({
       };
     const all = avertissements(facturesNorm, anneeNum);
     return {
-      bilan: construireBilan(normaliser(facturesNorm, anneeNum), anneeNum, pcsNum),
+      // Aperçu live : dérivés calculés sur les facteurs/superficie COURANTS (brouillon inclus) ;
+      // la confirmation (s4_donnees_statut) ne gate que l'export, pas l'aperçu.
+      bilan: construireBilan(normaliser(facturesNorm, anneeNum), anneeNum, pcsNum, {
+        facteurGesGaz: strToNum(facteurs.gaz),
+        facteurGesElec: strToNum(facteurs.elec),
+        superficiePi2,
+      }),
       // Chaque message est étiqueté « (gaz) » ou « (électricité) » → on l'affiche dans son onglet.
       avertsGaz: all.filter((a) => a.includes("(gaz")),
       avertsElec: all.filter((a) => a.includes("(électricité")),
@@ -377,7 +422,66 @@ export default function FacturesClient({
       repGaz: repartitionMois(facturesNorm, "gaz", anneeNum),
       repElec: repartitionMois(facturesNorm, "elec", anneeNum),
     };
-  }, [facturesNorm, anneeNum, pcsNum]);
+  }, [facturesNorm, anneeNum, pcsNum, facteurs.gaz, facteurs.elec, superficiePi2]);
+
+  // Degrés-jours courants (pour l'aperçu des figures A/B/C) : null si l'année de référence
+  // ne correspond pas à l'année enregistrée avec les DJ (évite d'associer des DJ à la mauvaise année).
+  const djApercu = useMemo(() => {
+    const anneeOk = djAnneeSaved == null || anneeNum == null || djAnneeSaved === anneeNum;
+    return { chauffage: strsToNums(djCh) as Serie, climatisation: strsToNums(djCl) as Serie, anneeOk };
+  }, [djCh, djCl, djAnneeSaved, anneeNum]);
+  const anneeMismatch = djAnneeSaved != null && anneeNum != null && djAnneeSaved !== anneeNum;
+
+  // Avertissements de cohérence (Q9 + US-38) — non bloquants, affichés sur l'onglet Bilan.
+  const coherence = useMemo(
+    () => [
+      ...bilanCoherence(bilan),
+      ...coherenceCompteurs(facturesNorm, compteurs),
+      ...coutUniteAberrant(facturesNorm),
+    ],
+    [bilan, facturesNorm, compteurs],
+  );
+
+  // --- Autosave bloc DJ+facteurs → repasse « brouillon » (R1) --------------------
+  const s4DonneesSaved = useRef(
+    JSON.stringify({ djCh: djToStrings(initialDj?.chauffage), djCl: djToStrings(initialDj?.climatisation), facteurs: {
+      gaz: numToStr(initialFacteurs.gaz), gazSource: initialFacteurs.gazSource, elec: numToStr(initialFacteurs.elec), elecSource: initialFacteurs.elecSource,
+    } }),
+  );
+  const [s4DonneesError, setS4DonneesError] = useState<string | null>(null);
+  useEffect(() => {
+    const ser = JSON.stringify({ djCh, djCl, facteurs });
+    if (ser === s4DonneesSaved.current) return;
+    setS4Statut("brouillon"); // toute modif → brouillon immédiatement (le Word ignore alors DJ/facteurs)
+    const t = setTimeout(async () => {
+      const chAll = strsToNums(djCh);
+      const clAll = strsToNums(djCl);
+      const vide = chAll.every((v) => v == null) && clAll.every((v) => v == null);
+      const { error } = await saveS4Donnees(projectId, {
+        degres_jours: vide ? null : { annee: anneeNum, chauffage: chAll, climatisation: clAll },
+        facteur_ges_gaz: strToNum(facteurs.gaz),
+        facteur_ges_gaz_source: facteurs.gazSource.trim() || null,
+        facteur_ges_elec: strToNum(facteurs.elec),
+        facteur_ges_elec_source: facteurs.elecSource.trim() || null,
+      });
+      setS4DonneesError(error);
+      if (!error) s4DonneesSaved.current = ser;
+    }, 800);
+    return () => clearTimeout(t);
+  }, [djCh, djCl, facteurs, anneeNum, projectId]);
+
+  async function confirmerS4Donnees() {
+    await setS4DonneesStatut(projectId, "confirme");
+    setS4Statut("confirme");
+  }
+  async function rouvrirS4Donnees() {
+    await setS4DonneesStatut(projectId, "brouillon");
+    setS4Statut("brouillon");
+  }
+  function viderDj() {
+    setDjCh(djToStrings(undefined));
+    setDjCl(djToStrings(undefined));
+  }
 
   const source: "gaz" | "elec" = onglet === "elec" ? "elec" : "gaz";
   const groupes = useMemo(() => grouperParCompteur(rows.filter((r) => r.source === source)), [rows, source]);
@@ -517,22 +621,43 @@ export default function FacturesClient({
       </nav>
 
       {onglet === "bilan" ? (
-        <Section4Bloc
-          annee={anneeNum}
-          bilan={bilan}
-          brouillons={brouillons}
-          titre={titre}
-          onTitre={setTitre}
-          s4={s4}
-          onS4={(p) => setS4((x) => ({ ...x, ...p }))}
-          onBlur={flushS4}
-          status={s4Status}
-          error={s4Error}
-          repGaz={repGaz}
-          repElec={repElec}
-          resoudreLigne={resoudreLigne}
-          onCorriger={corriger}
-        />
+        <div className="flex flex-col gap-6">
+          <Section4Bloc
+            annee={anneeNum}
+            bilan={bilan}
+            brouillons={brouillons}
+            titre={titre}
+            onTitre={setTitre}
+            s4={s4}
+            onS4={(p) => setS4((x) => ({ ...x, ...p }))}
+            onBlur={flushS4}
+            status={s4Status}
+            error={s4Error}
+            repGaz={repGaz}
+            repElec={repElec}
+            resoudreLigne={resoudreLigne}
+            onCorriger={corriger}
+          />
+          <DonneesS4Bloc
+            djCh={djCh}
+            djCl={djCl}
+            onDj={(kind, i, v) => (kind === "ch" ? setDjCh : setDjCl)((a) => a.map((x, j) => (j === i ? v : x)))}
+            onCollerDj={(ch, cl) => { setDjCh(ch); setDjCl(cl); }}
+            facteurs={facteurs}
+            onFacteurs={(p) => setFacteurs((f) => ({ ...f, ...p }))}
+            annee={anneeNum}
+            djAnnee={djAnneeSaved}
+            anneeMismatch={anneeMismatch}
+            onViderDj={viderDj}
+            statut={s4Statut}
+            onConfirmer={confirmerS4Donnees}
+            onRouvrir={rouvrirS4Donnees}
+            error={s4DonneesError}
+          />
+          <FiguresApercu bilan={bilan} dj={djApercu} />
+          <TableauxApercu bilan={bilan} superficiePi2={superficiePi2} facteursPresents={strToNum(facteurs.gaz) != null && strToNum(facteurs.elec) != null} />
+          <CoherenceApercu messages={coherence} />
+        </div>
       ) : (
         <div className="flex flex-col gap-5 lg:flex-row lg:items-start" data-onglet={source}>
           <div className="flex min-w-0 flex-1 flex-col gap-5">
@@ -1421,5 +1546,232 @@ function MoisPanneau({
         </>
       )}
     </div>
+  );
+}
+
+// --- Bloc « Degrés-jours et facteurs GES » (Phase 8, R1) ----------------------------
+const MOIS_DJ = ["Jan","Fév","Mar","Avr","Mai","Juin","Juil","Août","Sep","Oct","Nov","Déc"];
+
+function DonneesS4Bloc({
+  djCh, djCl, onDj, onCollerDj, facteurs, onFacteurs, annee, djAnnee, anneeMismatch, onViderDj,
+  statut, onConfirmer, onRouvrir, error,
+}: {
+  djCh: string[]; djCl: string[];
+  onDj: (kind: "ch" | "cl", i: number, v: string) => void;
+  onCollerDj: (ch: string[], cl: string[]) => void;
+  facteurs: { gaz: string; gazSource: string; elec: string; elecSource: string };
+  onFacteurs: (p: Partial<{ gaz: string; gazSource: string; elec: string; elecSource: string }>) => void;
+  annee: number | null; djAnnee: number | null; anneeMismatch: boolean; onViderDj: () => void;
+  statut: string; onConfirmer: () => void; onRouvrir: () => void; error: string | null;
+}) {
+  const [pasteOuvert, setPasteOuvert] = useState(false);
+  const confirme = statut === "confirme";
+  const num = "h-10 w-full rounded-md border border-n200 bg-n0 px-2 text-sm text-navy tabular-nums outline-none focus:border-navy";
+  return (
+    <section className="flex flex-col gap-4 rounded-md border border-n200 p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="font-display text-lg font-bold text-navy">Degrés-jours et facteurs GES</h2>
+        <div className="flex items-center gap-2">
+          <StatutBadge statut={confirme ? "confirme" : "brouillon"} />
+          {confirme ? (
+            <button type="button" onClick={onRouvrir} className="h-10 rounded-md border border-navy px-4 text-sm font-medium text-navy hover:bg-n50">Rouvrir</button>
+          ) : (
+            <button type="button" onClick={onConfirmer} className="h-10 rounded-md bg-amber px-4 text-sm font-medium text-navy hover:bg-amber-hover">Confirmer</button>
+          )}
+        </div>
+      </div>
+      <p className="text-xs text-n500">
+        {djAnnee != null ? `Degrés-jours ${djAnnee} · base ${BASE_DJ} °C` : `Degrés-jours · base ${BASE_DJ} °C`}
+        {" — "}le Word n’utilise ces valeurs que si le bloc est confirmé.
+      </p>
+      {error && <p className="rounded-md bg-error-tint px-3 py-2 text-sm text-error" role="alert">Échec de l’enregistrement : {error}</p>}
+      {anneeMismatch && (
+        <div className="flex flex-wrap items-center gap-3 rounded-md bg-amber-tint px-3 py-2 text-sm text-warning">
+          <span>⚠ Les degrés-jours sont enregistrés pour {djAnnee}, mais l’année de référence est {annee}.</span>
+          <button type="button" onClick={onViderDj} className="rounded-md border border-warning px-2 py-1 text-xs font-medium text-warning hover:bg-amber/10">Vider pour ressaisir</button>
+        </div>
+      )}
+
+      {/* Grille 12×2 (téléphone : colonnes empilées via grid) */}
+      <div className="flex items-center justify-between">
+        <h3 className="text-sm font-semibold text-navy">Degrés-jours mensuels</h3>
+        <button type="button" onClick={() => setPasteOuvert((v) => !v)} className="text-xs text-info underline">Coller depuis Excel</button>
+      </div>
+      {pasteOuvert && <CollerDj onColler={(ch, cl) => { onCollerDj(ch, cl); setPasteOuvert(false); }} onAnnuler={() => setPasteOuvert(false)} />}
+      <div className="overflow-x-auto">
+        <table className="w-full border-collapse text-sm">
+          <thead>
+            <tr className="text-left text-xs text-n500">
+              <th className="px-2 py-1 font-medium">Mois</th>
+              <th className="px-2 py-1 font-medium">Chauffage</th>
+              <th className="px-2 py-1 font-medium">Climatisation</th>
+            </tr>
+          </thead>
+          <tbody>
+            {MOIS_DJ.map((m, i) => (
+              <tr key={i}>
+                <td className="px-2 py-1 font-medium text-navy">{m}</td>
+                <td className="px-2 py-1">
+                  <input inputMode="decimal" aria-label={`Degrés-jours chauffage ${m}`} value={djCh[i]} onChange={(e) => onDj("ch", i, e.target.value)} className={num} />
+                </td>
+                <td className="px-2 py-1">
+                  <input inputMode="decimal" aria-label={`Degrés-jours climatisation ${m}`} value={djCl[i]} onChange={(e) => onDj("cl", i, e.target.value)} className={num} />
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {/* Facteurs d'émission (aucun défaut) */}
+      <h3 className="text-sm font-semibold text-navy">Facteurs d’émission (GES)</h3>
+      <div className="grid gap-4 sm:grid-cols-2">
+        <label className="flex flex-col gap-1">
+          <span className="text-xs font-medium text-n500">Gaz naturel (kg CO₂/m³)</span>
+          <input inputMode="decimal" value={facteurs.gaz} onChange={(e) => onFacteurs({ gaz: e.target.value })} className={num} />
+          <input placeholder="Source" value={facteurs.gazSource} onChange={(e) => onFacteurs({ gazSource: e.target.value })} className="h-9 rounded-md border border-n200 bg-n0 px-2 text-xs text-navy outline-none focus:border-navy" />
+        </label>
+        <label className="flex flex-col gap-1">
+          <span className="text-xs font-medium text-n500">Électricité (kg CO₂/kWh)</span>
+          <input inputMode="decimal" value={facteurs.elec} onChange={(e) => onFacteurs({ elec: e.target.value })} className={num} />
+          <input placeholder="Source" value={facteurs.elecSource} onChange={(e) => onFacteurs({ elecSource: e.target.value })} className="h-9 rounded-md border border-n200 bg-n0 px-2 text-xs text-navy outline-none focus:border-navy" />
+        </label>
+      </div>
+    </section>
+  );
+}
+
+// Coller 1 ou 2 colonnes Excel : aperçu avant remplacement, refuse si ≠ 12 lignes.
+function CollerDj({ onColler, onAnnuler }: { onColler: (ch: string[], cl: string[]) => void; onAnnuler: () => void }) {
+  const [texte, setTexte] = useState("");
+  const [cible, setCible] = useState<"deux" | "ch" | "cl">("deux");
+  const lignes = texte.split(/\r?\n/).map((l) => l.trim()).filter((l) => l !== "");
+  const cols = lignes.map((l) => l.split(/\t|;|\s{2,}/).map((c) => c.trim()));
+  const nbCol = cols.length ? Math.max(...cols.map((c) => c.length)) : 0;
+  const ok = lignes.length === 12;
+  function appliquer() {
+    const ch = Array.from({ length: 12 }, () => "");
+    const cl = Array.from({ length: 12 }, () => "");
+    cols.forEach((c, i) => {
+      if (nbCol >= 2 && cible === "deux") { ch[i] = c[0] ?? ""; cl[i] = c[1] ?? ""; }
+      else if (cible === "cl") cl[i] = c[0] ?? "";
+      else ch[i] = c[0] ?? "";
+    });
+    onColler(ch, cl);
+  }
+  return (
+    <div className="flex flex-col gap-2 rounded-md border border-info bg-info-tint/40 p-3">
+      <p className="text-xs text-navy">Collez 12 lignes (1 ou 2 colonnes). Le remplacement attend exactement 12 lignes.</p>
+      <select value={cible} onChange={(e) => setCible(e.target.value as "deux" | "ch" | "cl")} className="h-9 w-56 rounded-md border border-n200 bg-n0 px-2 text-sm text-navy">
+        <option value="deux">2 colonnes (chauffage, climatisation)</option>
+        <option value="ch">1 colonne → chauffage</option>
+        <option value="cl">1 colonne → climatisation</option>
+      </select>
+      <textarea value={texte} onChange={(e) => setTexte(e.target.value)} rows={5} className="rounded-md border border-n200 bg-n0 px-2 py-1 text-sm text-navy tabular-nums outline-none focus:border-navy" placeholder={"720\t0\n640\t0\n…"} />
+      <p className="text-xs text-n500">{lignes.length} ligne{lignes.length > 1 ? "s" : ""} détectée{lignes.length > 1 ? "s" : ""}{nbCol ? ` · ${nbCol} colonne${nbCol > 1 ? "s" : ""}` : ""}{ok ? "" : " — il en faut 12"}</p>
+      <div className="flex gap-2">
+        <button type="button" disabled={!ok} onClick={appliquer} className="h-9 rounded-md bg-amber px-3 text-sm font-medium text-navy hover:bg-amber-hover disabled:opacity-50">Remplacer</button>
+        <button type="button" onClick={onAnnuler} className="h-9 rounded-md border border-navy px-3 text-sm font-medium text-navy hover:bg-n50">Annuler</button>
+      </div>
+    </div>
+  );
+}
+
+// --- Aperçu des 5 figures (SVG partagé écran/Word) ----------------------------------
+function svgResponsive(svg: string): string {
+  return svg.replace(/width="\d+" height="\d+"/, 'style="width:100%;height:auto"');
+}
+function FiguresApercu({ bilan, dj }: { bilan: Bilan | null; dj: { chauffage: Serie; climatisation: Serie; anneeOk: boolean } }) {
+  if (!bilan) return null;
+  const djComplet = dj.anneeOk && dj.chauffage.every((v) => v != null) && dj.climatisation.every((v) => v != null);
+  const raisonDj = !dj.anneeOk ? "année des degrés-jours ≠ année de référence" : "degrés-jours incomplets (12 valeurs requises par colonne)";
+  const col = (k: keyof BilanMois): Serie => bilan.mois.map((m) => m[k] as Cell);
+  const complet = bilan.gazComplet && bilan.elecComplet;
+  const items: { titre: string; svg?: string; manque?: string }[] = [
+    { titre: "Figure A — Gaz naturel vs degrés-jours", ...(bilan.gazComplet && djComplet ? { svg: figureA(col("gazM3"), dj.chauffage, dj.climatisation) } : { manque: bilan.gazComplet ? raisonDj : "consommation de gaz incomplète" }) },
+    { titre: "Figure B — Électricité vs degrés-jours", ...(bilan.elecComplet && djComplet ? { svg: figureB(col("elecKwh"), dj.chauffage, dj.climatisation) } : { manque: bilan.elecComplet ? raisonDj : "consommation électrique incomplète" }) },
+    { titre: "Figure C — Énergie totale + degrés-jours", ...(complet && djComplet ? { svg: figureC(col("gazGj"), col("elecGj"), dj.chauffage, dj.climatisation) } : { manque: complet ? raisonDj : "bilan incomplet (mois manquants)" }) },
+    { titre: "Figure D — Répartition des coûts", ...(complet && bilan.total.elecCout != null && bilan.total.gazCout != null ? { svg: figureD(bilan.total.elecCout, bilan.total.gazCout) } : { manque: "bilan incomplet (coûts manquants)" }) },
+    { titre: "Figure E — Répartition de l’énergie", ...(complet && bilan.total.gazGj != null && bilan.total.elecGj != null ? { svg: figureE(bilan.total.gazGj, bilan.total.elecGj) } : { manque: "bilan incomplet (énergie manquante)" }) },
+  ];
+  return (
+    <section className="flex flex-col gap-4 rounded-md border border-n200 p-4">
+      <h2 className="font-display text-lg font-bold text-navy">Figures (aperçu)</h2>
+      <div className="grid gap-5 lg:grid-cols-2">
+        {items.map((it) => (
+          <figure key={it.titre} className="flex flex-col gap-1">
+            <figcaption className="text-sm font-medium text-navy">{it.titre}</figcaption>
+            {it.svg ? (
+              <div className="rounded-md border border-n100" dangerouslySetInnerHTML={{ __html: svgResponsive(it.svg) }} />
+            ) : (
+              <p className="rounded-md bg-amber-tint px-3 py-6 text-center text-sm text-warning">manquant : {it.manque}</p>
+            )}
+          </figure>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+// --- Aperçu tableaux Coût moyen + Ratio (= tableaux Word 4/5) ------------------------
+const cm = (v: Cell, u: string, dec = 0) => (v == null ? "—" : `${nombreFr(v, dec)} ${u}`);
+const cpct = (v: Cell, dec = 0) => (v == null ? "—" : `${nombreFr(v, dec)} %`);
+const ccout = (v: Cell) => (v == null ? "—" : montantFr(v));
+
+function TableauxApercu({ bilan, superficiePi2, facteursPresents }: { bilan: Bilan | null; superficiePi2: number | null; facteursPresents: boolean }) {
+  if (!bilan) return null;
+  const complet = bilan.gazComplet && bilan.elecComplet;
+  const d = bilan.derive;
+  const td = "border border-n200 px-2 py-1";
+  const ratioDispo = complet && facteursPresents && superficiePi2 != null;
+  return (
+    <section className="flex flex-col gap-4 rounded-md border border-n200 p-4">
+      <h2 className="font-display text-lg font-bold text-navy">Tableaux Coût moyen et Ratio (aperçu)</h2>
+      {!complet ? (
+        <p className="rounded-md bg-amber-tint px-3 py-2 text-sm text-warning">manquant : bilan incomplet — le tableau Coût moyen n’est pas disponible.</p>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="border-collapse text-sm tabular-nums">
+            <tbody>
+              <tr className="bg-n50 font-medium text-navy"><td className={td}>Source</td><td className={td}>Électricité</td><td className={td}>Gaz naturel</td></tr>
+              <tr><td className={`${td} font-medium`}>Consommation annuelle</td><td className={td}>{cm(bilan.total.elecKwh, "kWh")}</td><td className={td}>{cm(bilan.total.gazM3, "m³")}</td></tr>
+              <tr><td className={`${td} font-medium`}>Coût</td><td className={td}>{ccout(bilan.total.elecCout)}</td><td className={td}>{ccout(bilan.total.gazCout)}</td></tr>
+              <tr><td className={`${td} font-medium`}>Coût moyen</td><td className={td}>{cm(d.coutMoyenElec, "$/kWh", 3)}</td><td className={td}>{cm(d.coutMoyenGaz, "$/m³", 3)}</td></tr>
+            </tbody>
+          </table>
+        </div>
+      )}
+      {!ratioDispo ? (
+        <p className="rounded-md bg-amber-tint px-3 py-2 text-sm text-warning">
+          manquant : le tableau Ratio exige un bilan complet, les deux facteurs GES et une superficie confirmée{superficiePi2 == null ? " (superficie absente de la description confirmée)" : ""}.
+        </p>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="border-collapse text-sm tabular-nums">
+            <tbody>
+              <tr className="bg-n50 font-medium text-navy"><td className={td}>Source</td><td className={td}>Consommation</td><td className={td}>Coûts (av.tx)</td><td className={td}>GES (t CO₂ éq.)</td></tr>
+              <tr><td className={`${td} font-medium`}>Électricité</td><td className={td}>{cm(bilan.total.elecKwh, "kWh")} · {cpct(d.pctEnergieElec)}</td><td className={td}>{ccout(bilan.total.elecCout)}</td><td className={td}>{cm(d.gesElecT, "t", 1)} · {cpct(d.pctGesElec, 1)}</td></tr>
+              <tr><td className={`${td} font-medium`}>Gaz naturel</td><td className={td}>{cm(bilan.total.gazM3, "m³")} · {cpct(d.pctEnergieGaz)}</td><td className={td}>{ccout(bilan.total.gazCout)}</td><td className={td}>{cm(d.gesGazT, "t", 1)} · {cpct(d.pctGesGaz, 1)}</td></tr>
+              <tr><td className={`${td} font-medium`}>Énergie totale</td><td className={td}>{cm(bilan.total.totGj, "GJ")} · 100 %</td><td className={td}>{ccout(bilan.total.totCout)}</td><td className={td}>{cm(d.gesTotalT, "t", 1)} · 100 %</td></tr>
+              <tr><td className={`${td} font-medium`}>Intensité</td><td className={td}>{cm(d.energieKwhParPi2, "kWh/pi²", 1)}</td><td className={td}>{cm(d.coutParPi2, "$/pi²", 1)}</td><td className={td}>{cm(d.gesKgParPi2, "kg/pi²", 1)}</td></tr>
+              <tr><td className={`${td} font-medium`}>Énergie totale</td><td className={td}>{cm(d.energieGjParM2, "GJ/m²", 1)}</td><td className={td}>{cm(d.coutParM2, "$/m²", 1)}</td><td className={td}>{cm(d.gesKgParM2, "kg/m²", 1)}</td></tr>
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
+}
+
+// --- Avertissements de cohérence (non bloquants) ------------------------------------
+function CoherenceApercu({ messages }: { messages: string[] }) {
+  if (!messages.length) return null;
+  return (
+    <section className="flex flex-col gap-2 rounded-md border border-warning bg-amber-tint px-4 py-3">
+      <h2 className="text-sm font-semibold text-warning">Avertissements de cohérence (non bloquants)</h2>
+      <ul className="list-disc pl-5 text-sm text-navy">
+        {messages.map((m, i) => <li key={i}>{m}</li>)}
+      </ul>
+    </section>
   );
 }
